@@ -63,7 +63,6 @@ func trayStatus(sum TraySummary) string {
 
 func (a *appShell) buildTrayMenu() *mygo.Menu {
 	sum := a.service.GetSummary()
-	tasks := a.service.ListTasks()
 	open := func(action string) func(*mygo.MenuItem, *mygo.Window) {
 		return func(*mygo.MenuItem, *mygo.Window) {
 			a.showWindow()
@@ -82,34 +81,6 @@ func (a *appShell) buildTrayMenu() *mygo.Menu {
 		{Label: "打开 TaskPod", Icon: icon, Subtitle: trayStatus(sum), Click: open("")},
 		{Label: "新建 / 导入任务…", Accelerator: "CmdOrCtrl+N", Click: open("create")},
 		mygo.Separator(),
-	}
-
-	// Quick-run list (up to 5 non-archived tasks).
-	var quickItems []*mygo.MenuItem
-	for _, t := range tasks {
-		if t.Status == StatusArchived {
-			continue
-		}
-		taskID := t.ID
-		label := fmt.Sprintf("运行：%s", t.Name)
-		quickItems = append(quickItems, &mygo.MenuItem{
-			Label:    label,
-			Disabled: t.IsRunning,
-			Click: func(*mygo.MenuItem, *mygo.Window) {
-				go func() {
-					if err := a.service.RunTaskNow(taskID); err != nil {
-						log.Printf("tray run task %s: %v", taskID, err)
-					}
-				}()
-			},
-		})
-		if len(quickItems) >= 5 {
-			break
-		}
-	}
-	if len(quickItems) > 0 {
-		items = append(items, quickItems...)
-		items = append(items, mygo.Separator())
 	}
 
 	if sum.ActiveCount+sum.PausedCount+sum.ErrorCount > 0 {

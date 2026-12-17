@@ -454,7 +454,7 @@
       <span class="brand-mark" aria-hidden="true">
         <Icons name="logo" size={18} />
       </span>
-      taskpod
+      Task Pod
     </div>
 
     <nav class="nav" aria-label="主导航">

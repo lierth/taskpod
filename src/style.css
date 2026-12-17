@@ -500,6 +500,12 @@ textarea:focus-visible {
   white-space: nowrap;
 }
 
+.text-button svg,
+.icon-button svg,
+.status-mark svg {
+  display: block;
+}
+
 .text-button:hover:not(:disabled) {
   background: var(--pill);
   color: var(--fg);
@@ -747,18 +753,18 @@ textarea:focus-visible {
 }
 
 .event-row {
-  min-height: 52px;
+  min-height: 54px;
   display: grid;
-  grid-template-columns: 22px minmax(0, 1fr) 190px auto 34px;
+  grid-template-columns: 22px minmax(0, 1fr) minmax(180px, 240px) auto 34px;
   gap: 10px;
   align-items: center;
-  padding: 9px 12px 9px 14px;
+  padding: 10px 12px 10px 14px;
   border-bottom: 1px solid var(--line-2);
   transition: background .12s var(--ease);
 }
 
 .event-row.archived-row {
-  grid-template-columns: 22px minmax(0, 1fr) 190px auto;
+  grid-template-columns: 22px minmax(0, 1fr) minmax(180px, 240px) auto;
 }
 
 .event-row:last-child {
@@ -824,9 +830,12 @@ textarea:focus-visible {
 }
 
 .event-copy {
-  display: block;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 3px;
   text-align: left;
-  padding: 2px 0;
+  padding: 0;
   border-radius: 6px;
   min-width: 0;
 }
@@ -839,6 +848,7 @@ textarea:focus-visible {
   display: flex;
   align-items: center;
   gap: 6px;
+  line-height: 1.25;
   min-width: 0;
 }
 
@@ -866,10 +876,10 @@ textarea:focus-visible {
 }
 
 .event-meta {
-  margin-top: 2px;
   display: flex;
   flex-wrap: wrap;
   gap: 5px;
+  line-height: 1.25;
   color: var(--muted);
   font-size: 11.5px;
 }
@@ -881,15 +891,22 @@ textarea:focus-visible {
 }
 
 .result {
-  width: 190px;
-  text-align: right;
+  width: 100%;
   min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 3px;
+  text-align: left;
 }
 
 .result strong {
   display: block;
+  max-width: 100%;
   font-size: 12px;
   font-weight: 500;
+  line-height: 1.25;
   color: var(--fg-2);
   white-space: nowrap;
   overflow: hidden;
@@ -902,7 +919,7 @@ textarea:focus-visible {
 
 .result small {
   display: block;
-  margin-top: 1px;
+  line-height: 1.25;
   color: var(--muted);
   font-size: 11px;
 }

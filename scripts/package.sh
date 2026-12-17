@@ -194,9 +194,11 @@ fi
 echo ""
 echo "==> Done! Build artifacts:"
 du -sh "$APP_PATH"
-for file in "${ARTIFACTS[@]}"; do
-  ls -lh "$file"
-done
+if [[ "${#ARTIFACTS[@]}" -gt 0 ]]; then
+  for file in "${ARTIFACTS[@]}"; do
+    ls -lh "$file"
+  done
+fi
 if [[ -f "${OUT_DIR}/SHA256SUMS.txt" ]]; then
   cat "${OUT_DIR}/SHA256SUMS.txt"
 fi
