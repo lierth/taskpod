@@ -642,3 +642,36 @@ func TestParseScutilProxy(t *testing.T) {
 		t.Fatalf("unexpected PACURL: %q", info.PACURL)
 	}
 }
+
+func TestListTasksOrderIsDeterministicOnSameCreatedAt(t *testing.T) {
+	dir := t.TempDir()
+	svc, err := newTaskServiceWithDir(dir)
+	if err != nil {
+		t.Fatalf("init service: %v", err)
+	}
+	defer svc.Shutdown()
+
+	ts := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	svc.mu.Lock()
+	for _, pair := range []struct{ id, name string }{
+		{"c", "Task C"},
+		{"a", "Task A"},
+		{"b", "Task B"},
+	} {
+		svc.tasks[pair.id] = Task{ID: pair.id, Name: pair.name, CreatedAt: ts}
+	}
+	svc.mu.Unlock()
+
+	first := svc.ListTasks()
+	for i := 0; i < 20; i++ {
+		got := svc.ListTasks()
+		for idx := range first {
+			if got[idx].ID != first[idx].ID {
+				t.Fatalf("order changed on iteration %d: got %v want %v", i, got[idx].ID, first[idx].ID)
+			}
+		}
+	}
+	if first[0].Name != "Task A" || first[1].Name != "Task B" || first[2].Name != "Task C" {
+		t.Fatalf("unexpected deterministic order: %s, %s, %s", first[0].Name, first[1].Name, first[2].Name)
+	}
+}
