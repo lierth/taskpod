@@ -186,7 +186,7 @@ func fetchLatestGitHubRelease(ctx context.Context, client *http.Client, apiBaseU
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusNotFound {
-		return githubRelease{}, errors.New("仓库尚未发布任何 GitHub Release")
+		return githubRelease{}, errors.New("未找到可用的 GitHub Release（仓库可能尚未发布正式版本）")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))

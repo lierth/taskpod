@@ -27,6 +27,14 @@ Under `build/` (configurable via `--out`):
 - `taskpod-<version>-<arch>.zip` (used by the built-in GitHub Release updater)
 - `SHA256SUMS.txt`
 
+## Regenerating Bindings
+
+Whenever exported Go methods or structs on `TaskService` change, regenerate `src/mygo.ts` before building:
+
+```bash
+bun run generate
+```
+
 ## Release Workflow
 
 Pushing a version tag `vX.Y.Z` triggers `.github/workflows/release.yml`, which builds `arm64` and `amd64` packages on `macos-15` and publishes a GitHub Release with `SHA256SUMS.txt`.

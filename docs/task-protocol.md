@@ -88,9 +88,21 @@ A protocol script prints a single JSON object to `stdout`:
 }
 ```
 
-## Webhook Notification Payload
+## Scheduling
 
-When the `webhook` channel is enabled, TaskPod sends an HTTP `POST` (`Content-Type: application/json`, optional `X-TaskPod-Secret` header):
+- **`cron`**: Standard 5-field expressions (`minute hour dom month dow`) supporting ranges, steps, lists, month/weekday names, and `@hourly` / `@daily` / `@weekly` / `@monthly` macros.
+- **`interval`**: Fixed interval in seconds (`>= 1`).
+- **`once`**: Single execution at an RFC3339 timestamp (or immediately when empty).
+- **`manual`**: On-demand execution only (from the main window or menu bar).
+
+## Notification Channels & Payloads
+
+Each task can trigger notifications on any combination of `failure`, `success`, `matched`, and `output_change`, across **Telegram**, **Bark**, **Webhook**, and **Email (SMTP)** (plus macOS native notifications).
+
+- **Telegram**: Supports customizable message templates with `{{task}}`, `{{trigger}}`, `{{status}}`, `{{summary}}`, `{{error}}`, `{{time}}`, `{{url}}`, and `{{urlLine}}`.
+- **Bark**: Sends push notifications with configurable server URL, group, level (`active` / `timeSensitive` / `passive`), and click URL.
+- **Email (SMTP)**: Supports **SSL/TLS (465)**, **STARTTLS (587)**, and **plain (25)** modes, multiple comma-separated recipients, UTF-8 headers/body, and automatic password redaction in logs.
+- **Webhook**: Sends an HTTP `POST` (`Content-Type: application/json`, optional `X-TaskPod-Secret` header, and optional custom headers):
 
 ```json
 {
@@ -108,3 +120,9 @@ When the `webhook` channel is enabled, TaskPod sends an HTTP `POST` (`Content-Ty
   "url": ""
 }
 ```
+
+## Proxy Behavior
+
+- **Follow System (`system`)**: Inspects the active macOS system proxy (`CFNetwork` / `scutil --proxy`) and environment variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`), displays active HTTP/HTTPS/SOCKS5/PAC proxies in Settings, and propagates them to child task processes.
+- **Direct (`off`)**: Strips proxy environment variables and connects directly.
+- **Custom (`custom`)**: Routes HTTP notifications, update checks, and child task proxy env vars through the configured HTTP/HTTPS/SOCKS5 proxy URL.

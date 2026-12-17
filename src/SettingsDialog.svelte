@@ -1,7 +1,5 @@
 <script lang="ts">
   import { createEventDispatcher, onMount } from "svelte";
-  import telegramLogo from "./brands/telegram.svg";
-  import barkLogo from "./brands/bark.png";
   import Icons from "./Icons.svelte";
   import { TaskService, type AppSettings, type RuntimeInfo, type SystemProxyInfo } from "./mygo";
 
@@ -321,7 +319,10 @@
         {:else if tab === "notify"}
           <div class="section-block">
             <div class="section-head">
-              <div class="provider"><img src={telegramLogo} width="22" height="22" alt="" />Telegram</div>
+              <div class="provider">
+                <span class="provider-icon"><Icons name="send" size={14} /></span>
+                Telegram
+              </div>
               <button
                 class="secondary"
                 disabled={testingChannel !== "" || busy}
@@ -363,7 +364,10 @@
 
           <div class="section-block">
             <div class="section-head">
-              <div class="provider"><img src={barkLogo} width="22" height="22" alt="" />Bark</div>
+              <div class="provider">
+                <span class="provider-icon"><Icons name="bell" size={14} /></span>
+                Bark
+              </div>
               <button
                 class="secondary"
                 disabled={testingChannel !== "" || busy}

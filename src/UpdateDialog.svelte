@@ -48,6 +48,11 @@
     }
   }
 
+  function formatErr(err: unknown): string {
+    const raw = err instanceof Error ? err.message : String(err);
+    return raw.replace(/^CallError:\s*/i, "").trim();
+  }
+
   async function checkNow() {
     checking = true;
     errorMsg = "";
@@ -56,7 +61,7 @@
       currentVersion = info.currentVersion;
       dispatch("checked", info);
     } catch (err) {
-      errorMsg = String(err);
+      errorMsg = formatErr(err);
     } finally {
       checking = false;
     }
@@ -78,7 +83,7 @@
     pollTimer = setInterval(async () => {
       try {
         progress = await TaskService.getUpdateProgress();
-        if (progress.stage === "error" || progress.stage === "done" || progress.stage === "restarting") {
+        if (progress.stage === "error" || progress.stage === "relaunching") {
           stopPolling();
         }
       } catch {
@@ -87,10 +92,10 @@
     }, 200);
 
     try {
-      await TaskService.installUpdate();
+      await TaskService.downloadAndInstallUpdate();
       progress = await TaskService.getUpdateProgress();
     } catch (err) {
-      errorMsg = String(err);
+      errorMsg = formatErr(err);
       stopPolling();
       installing = false;
     }
@@ -98,9 +103,9 @@
 
   async function openInBrowser() {
     try {
-      await TaskService.openReleaseURL(info?.releaseUrl || "");
+      await TaskService.openExternalURL(info?.releaseUrl || "https://github.com/lierth/taskpod/releases");
     } catch (err) {
-      errorMsg = String(err);
+      errorMsg = formatErr(err);
     }
   }
 
@@ -187,14 +192,14 @@
             </div>
           {/if}
 
-          {#if !info.canAutoInstall && info.cannotInstallReason}
+          {#if !info.canSelfUpdate}
             <div class="notice warning" style="margin-top: 12px; margin-bottom: 0;">
               <span class="notice-icon"><Icons name="alert" size={14} /></span>
-              <div class="notice-body">{info.cannotInstallReason}</div>
+              <div class="notice-body">当前环境不支持一键替换安装，请点击下方按钮前往浏览器下载。</div>
             </div>
           {/if}
 
-          {#if installing || progress.stage === "restarting" || progress.stage === "done"}
+          {#if installing || progress.stage === "relaunching"}
             <div class="update-progress">
               <div class="record-head">
                 <span class="hint">{progress.message || "正在更新…"}</span>
@@ -220,7 +225,7 @@
           </div>
         {/if}
       {:else}
-        <p class="hint num">当前版本 v{currentVersion || "0.4.0"}</p>
+        <p class="hint num">当前版本 v{currentVersion || "1.0.0"}</p>
       {/if}
     </div>
 
@@ -236,7 +241,7 @@
           </button>
         {/if}
         <button class="secondary" disabled={installing} on:click={() => dispatch("close")}>关闭</button>
-        {#if info?.hasUpdate && info.canAutoInstall}
+        {#if info?.hasUpdate && info.canSelfUpdate}
           <button class="primary" disabled={installing} on:click={startInstall}>
             <Icons name="download" size={14} />
             {installing ? "更新中…" : "更新并重启"}
