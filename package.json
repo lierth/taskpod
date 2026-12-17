@@ -1,5 +1,5 @@
 {
-  "name": "event-monitor",
+  "name": "taskpod",
   "private": true,
   "type": "module",
   "scripts": {
@@ -10,7 +10,7 @@
     "build:app": "env -u GOROOT mygo build -skip-dmg",
     "package": "./scripts/package.sh",
     "package:universal": "./scripts/package.sh --platform darwin/universal",
-    "pack:monitor": "./scripts/pack-monitor.sh",
+    "pack:task": "./scripts/pack-task.sh",
     "generate": "env -u GOROOT mygo generate",
     "test:go": "env -u GOROOT go test -race -v ./...",
     "dev:web": "vite",

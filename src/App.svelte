@@ -1,50 +1,54 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import EventDrawer from "./EventDrawer.svelte";
+  import CreateTaskModal from "./CreateTaskModal.svelte";
   import Icons from "./Icons.svelte";
   import SettingsDialog from "./SettingsDialog.svelte";
+  import TaskDrawer from "./TaskDrawer.svelte";
   import UpdateDialog from "./UpdateDialog.svelte";
   import {
-    MonitorService,
+    TaskService,
     events as appEvents,
     type AppSettings,
-    type Event,
+    type Task,
     type TraySummary,
     type UpdateInfo,
   } from "./mygo";
 
-  let events: Event[] = [];
+  let tasks: Task[] = [];
   let summary: TraySummary = {
     activeCount: 0,
     runningCount: 0,
     matchedCount: 0,
     errorCount: 0,
     pausedCount: 0,
+    manualCount: 0,
+    totalCount: 0,
   };
+
   const stats = [
-    { filter: "active", label: "监控中", icon: "eye", count: "activeCount" },
+    { filter: "active", label: "定时中", icon: "clock", count: "activeCount" },
     { filter: "running", label: "运行中", icon: "activity", count: "runningCount" },
-    { filter: "matched", label: "已匹配", icon: "circle-check", count: "matchedCount" },
+    { filter: "matched", label: "已命中", icon: "circle-check", count: "matchedCount" },
     { filter: "error", label: "异常", icon: "alert", count: "errorCount" },
   ] as const;
-  let settings: AppSettings | null = null;
 
+  let settings: AppSettings | null = null;
   let view: "active" | "archived" = "active";
   let statusFilter: "all" | "active" | "running" | "matched" | "error" = "all";
   let searchQuery = "";
   let selectedId: string | null = null;
 
   let showSettings = false;
-  let settingsTab: "notify" | "proxy" | "general" = "notify";
-  let showImportModal = false;
-  let pendingImportFile: File | null = null;
+  let settingsTab: "notify" | "proxy" | "general" = "general";
+  let showCreateModal = false;
+  let createModalTab: "script" | "import" | "binary" = "script";
+  let pendingDropFile: File | null = null;
   let showUpdateDialog = false;
   let updateAutoCheck = true;
   let updateInstalling = false;
   let updateInfo: UpdateInfo | null = null;
-  let pendingDelete: Event | null = null;
+  let pendingDelete: Task | null = null;
   let deleting = false;
-  let trustConfirmed = false;
 
   let dragging = false;
   let dragDepth = 0;
@@ -52,38 +56,37 @@
   let message = "";
   let messageIsError = false;
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
-  let busy = false;
   let batchBusy = false;
-  let fileInput: HTMLInputElement | null = null;
 
-  $: activeEvents = events.filter((e) => e.status !== "archived");
-  $: archivedEvents = events.filter((e) => e.status === "archived");
-  $: viewEvents = view === "archived" ? archivedEvents : activeEvents;
-  $: selected = selectedId ? events.find((e) => e.id === selectedId) ?? null : null;
+  $: activeTasks = tasks.filter((t) => t.status !== "archived");
+  $: archivedTasks = tasks.filter((t) => t.status === "archived");
+  $: viewTasks = view === "archived" ? archivedTasks : activeTasks;
+  $: selected = selectedId ? tasks.find((t) => t.id === selectedId) ?? null : null;
 
-  $: visibleEvents = viewEvents.filter((event) => {
+  $: visibleTasks = viewTasks.filter((task) => {
     if (view === "active" && statusFilter !== "all") {
-      if (statusFilter === "active" && event.status !== "active") return false;
-      if (statusFilter === "running" && !event.isRunning) return false;
+      if (statusFilter === "active" && task.status !== "active") return false;
+      if (statusFilter === "running" && !task.isRunning) return false;
       if (
         statusFilter === "matched" &&
-        event.status !== "matched_stopped" &&
-        !(event.status === "active" && event.lastStatus === "matched")
+        task.status !== "matched_stopped" &&
+        !(task.status === "active" && task.lastStatus === "matched")
       ) {
         return false;
       }
-      if (statusFilter === "error" && event.status !== "error_paused" && event.lastStatus !== "error") {
+      if (statusFilter === "error" && task.status !== "error_paused" && task.lastStatus !== "error") {
         return false;
       }
     }
     const q = searchQuery.trim().toLowerCase();
     if (!q) return true;
     return (
-      event.name.toLowerCase().includes(q) ||
-      event.fileName.toLowerCase().includes(q) ||
-      (event.description || "").toLowerCase().includes(q) ||
-      (event.lastSummary || "").toLowerCase().includes(q) ||
-      (event.lastError || "").toLowerCase().includes(q)
+      task.name.toLowerCase().includes(q) ||
+      task.fileName.toLowerCase().includes(q) ||
+      task.runtime.toLowerCase().includes(q) ||
+      (task.description || "").toLowerCase().includes(q) ||
+      (task.lastSummary || "").toLowerCase().includes(q) ||
+      (task.lastError || "").toLowerCase().includes(q)
     );
   });
 
@@ -106,82 +109,87 @@
   onMount(() => {
     refresh();
     loadMeta();
-    const timer = setInterval(refresh, 1500);
-    const offTray = appEvents.trayAction.on((action) => {
-      if (showUpdateDialog || pendingDelete || showImportModal) return;
-      if (action === "settings") openSettings();
-      if (action === "import" && !showSettings) openImportModal();
-      if (action === "update") openUpdateDialog(true);
-    });
+
+    const timer = setInterval(refresh, 2500);
     const mq = window.matchMedia?.("(prefers-color-scheme: dark)");
-    const onSchemeChange = () => {
-      if (!settings || settings.theme === "system") {
-        applyTheme("system");
-      }
-    };
+    const onSchemeChange = () => applyTheme(settings?.theme || "system");
     mq?.addEventListener?.("change", onSchemeChange);
 
-    const onKey = (e: KeyboardEvent) => {
-      const mod = e.metaKey || e.ctrlKey;
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      const inInput = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+    const offTray = appEvents.trayAction.on((action) => {
+      if (action === "create" || action === "import") {
+        openCreateModal(action === "import" ? "import" : "script");
+      } else if (action === "settings") {
+        openSettings();
+      } else if (action === "update") {
+        openUpdateDialog(true);
+      }
+    });
 
+    const onKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      const editing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
       if (e.key === "Escape") {
-        if (pendingDelete && !deleting) pendingDelete = null;
-        else if (showUpdateDialog && !updateInstalling) showUpdateDialog = false;
-        else if (showImportModal) closeImportModal();
-        else if (showSettings) closeSettings();
-        else if (selectedId) selectedId = null;
-        else if (searchQuery) searchQuery = "";
-        else if (statusFilter !== "all") statusFilter = "all";
+        if (pendingDelete && !deleting) {
+          pendingDelete = null;
+        } else if (showCreateModal) {
+          closeCreateModal();
+        } else if (showUpdateDialog && !updateInstalling) {
+          showUpdateDialog = false;
+        } else if (showSettings) {
+          closeSettings();
+        } else if (selectedId) {
+          selectedId = null;
+        }
         return;
       }
-
-      if (mod && e.key === ",") {
-        e.preventDefault();
-        openSettings();
-      } else if (mod && e.key.toLowerCase() === "r" && !inInput) {
-        e.preventDefault();
-        refresh();
-      } else if (mod && e.key.toLowerCase() === "i" && !inInput && !showSettings && !showUpdateDialog) {
-        e.preventDefault();
-        openImportModal();
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey) {
+        const k = e.key.toLowerCase();
+        if (k === ",") {
+          e.preventDefault();
+          openSettings();
+        } else if (k === "n" && !editing) {
+          e.preventDefault();
+          openCreateModal("script");
+        } else if (k === "i" && !editing) {
+          e.preventDefault();
+          openCreateModal("import");
+        } else if (k === "r" && !editing) {
+          e.preventDefault();
+          refresh();
+        }
       }
     };
     window.addEventListener("keydown", onKey);
+
     return () => {
-      offTray();
       clearInterval(timer);
-      if (toastTimer) clearTimeout(toastTimer);
+      offTray();
       mq?.removeEventListener?.("change", onSchemeChange);
       window.removeEventListener("keydown", onKey);
+      if (toastTimer) clearTimeout(toastTimer);
     };
   });
 
   async function loadMeta() {
     try {
-      const cfg = await MonitorService.getSettings();
-      settings = cfg;
-      applyTheme(cfg.theme);
-      if (cfg.autoCheckUpdates) {
-        MonitorService.checkForUpdate()
+      settings = await TaskService.getSettings();
+      applyTheme(settings.theme);
+      if (settings.autoCheckUpdates) {
+        TaskService.checkForUpdate()
           .then((info) => {
             updateInfo = info;
           })
           .catch(() => {});
       }
     } catch {
-      // Retry on demand when opening Settings.
+      // Ignore transient startup errors.
     }
   }
 
   async function refresh() {
     try {
-      const [list, sum] = await Promise.all([
-        MonitorService.listEvents(),
-        MonitorService.getSummary(),
-      ]);
-      events = list || [];
+      const [list, sum] = await Promise.all([TaskService.listTasks(), TaskService.getSummary()]);
+      tasks = list;
       summary = sum;
     } catch (err) {
       setToast(String(err), true);
@@ -189,14 +197,12 @@
   }
 
   async function openSettings(tab: "notify" | "proxy" | "general" = "general") {
-    if (showSettings || showImportModal || pendingDelete || showUpdateDialog) return;
     settingsTab = tab;
     if (!settings) {
       try {
-        settings = await MonitorService.getSettings();
-        applyTheme(settings.theme);
+        settings = await TaskService.getSettings();
       } catch (err) {
-        setToast(`无法加载设置：${String(err)}`, true);
+        setToast(String(err), true);
         return;
       }
     }
@@ -205,28 +211,22 @@
 
   function closeSettings() {
     showSettings = false;
-    if (settings) {
-      applyTheme(settings.theme);
-    }
+    if (settings) applyTheme(settings.theme);
   }
 
   function openUpdateDialog(forceCheck = false) {
-    if (forceCheck) {
-      updateInfo = null;
-    }
     updateAutoCheck = forceCheck || !updateInfo;
+    if (forceCheck) updateInfo = null;
     showUpdateDialog = true;
   }
 
   function setToast(text: string, isErr = false) {
-    if (toastTimer) clearTimeout(toastTimer);
     message = text;
     messageIsError = isErr;
-    if (text) {
-      toastTimer = setTimeout(() => {
-        message = "";
-      }, isErr ? 8000 : 4000);
-    }
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      message = "";
+    }, isErr ? 5500 : 3200);
   }
 
   function dismissToast() {
@@ -243,133 +243,108 @@
     statusFilter = statusFilter === next ? "all" : next;
   }
 
-  function toBase64(bytes: Uint8Array) {
-    let binary = "";
-    const chunk = 0x8000;
-    for (let i = 0; i < bytes.length; i += chunk) {
-      binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
-    }
-    return btoa(binary);
+  function openCreateModal(tab: "script" | "import" | "binary" = "script", file: File | null = null) {
+    createModalTab = file ? "import" : tab;
+    pendingDropFile = file;
+    showCreateModal = true;
   }
 
-  function openImportModal(file: File | null = null) {
-    trustConfirmed = false;
-    pendingImportFile = file;
-    showImportModal = true;
+  function closeCreateModal() {
+    showCreateModal = false;
+    pendingDropFile = null;
   }
 
-  function closeImportModal() {
-    if (busy) return;
-    showImportModal = false;
-    pendingImportFile = null;
-  }
-
-  async function importSelectedFile(file: File) {
-    busy = true;
-    try {
-      const content = toBase64(new Uint8Array(await file.arrayBuffer()));
-      const event = file.name.toLowerCase().endsWith(".zip")
-        ? await MonitorService.importPackage(file.name, content)
-        : await MonitorService.importScript(file.name, content);
-      showImportModal = false;
-      pendingImportFile = null;
-      view = "active";
-      statusFilter = "all";
-      await refresh();
-      selectedId = event.id;
-      setToast(`已导入「${event.name}」`);
-    } catch (error) {
-      setToast(String(error), true);
-    } finally {
-      busy = false;
-    }
-  }
-
-  async function onFileInputChange(e: { currentTarget: HTMLInputElement }) {
-    const file = e.currentTarget.files?.[0];
-    e.currentTarget.value = "";
-    if (!file) return;
-    await importSelectedFile(file);
-  }
-
-  async function importDirectory() {
-    busy = true;
-    try {
-      const event = await MonitorService.pickAndImportDirectory();
-      showImportModal = false;
-      pendingImportFile = null;
-      view = "active";
-      statusFilter = "all";
-      await refresh();
-      selectedId = event.id;
-      setToast(`已导入「${event.name}」`);
-    } catch (error) {
-      const msg = String(error);
-      if (!msg.includes("已取消")) {
-        setToast(msg, true);
-      }
-    } finally {
-      busy = false;
-    }
+  async function onTaskCreated(task: Task) {
+    closeCreateModal();
+    view = "active";
+    statusFilter = "all";
+    selectedId = task.id;
+    setToast(`已添加任务「${task.name}」`);
+    await refresh();
   }
 
   function onDragEnter(e: DragEvent) {
-    if (!e.dataTransfer?.types?.includes("Files")) return;
+    if (!e.dataTransfer?.types.includes("Files")) return;
     e.preventDefault();
-    dragDepth++;
+    dragDepth += 1;
     dragging = true;
   }
 
   function onDragOver(e: DragEvent) {
-    if (!e.dataTransfer?.types?.includes("Files")) return;
+    if (!e.dataTransfer?.types.includes("Files")) return;
     e.preventDefault();
   }
 
   function onDragLeave(e: DragEvent) {
-    if (!dragging) return;
-    e.preventDefault();
+    if (!e.dataTransfer?.types.includes("Files")) return;
     dragDepth = Math.max(0, dragDepth - 1);
     if (dragDepth === 0) dragging = false;
   }
 
   function onDrop(e: DragEvent) {
-    if (!dragging) return;
     e.preventDefault();
     dragDepth = 0;
     dragging = false;
     const file = e.dataTransfer?.files?.[0];
-    if (file) {
-      openImportModal(file);
+    if (!file) return;
+    openCreateModal("import", file);
+  }
+
+  async function toggle(task: Task) {
+    try {
+      const next = task.status !== "active";
+      await TaskService.setTaskActive(task.id, next);
+      await refresh();
+    } catch (err) {
+      setToast(String(err), true);
     }
   }
 
-  async function toggle(event: Event) {
+  async function run(task: Task) {
     try {
-      await MonitorService.setEventActive(event.id, event.status !== "active");
+      await TaskService.runTaskNow(task.id);
+      setToast(`开始运行「${task.name}」`);
       await refresh();
-    } catch (error) {
-      setToast(String(error), true);
+    } catch (err) {
+      setToast(String(err), true);
     }
   }
 
-  async function run(event: Event) {
+  async function restore(task: Task) {
     try {
-      await MonitorService.runEvent(event.id);
-      setToast(`已开始运行「${event.name}」`);
+      await TaskService.restoreTask(task.id);
+      setToast(`已恢复「${task.name}」`);
       await refresh();
-    } catch (error) {
-      setToast(String(error), true);
+    } catch (err) {
+      setToast(String(err), true);
+    }
+  }
+
+  async function confirmDelete() {
+    if (!pendingDelete || deleting) return;
+    deleting = true;
+    const target = pendingDelete;
+    try {
+      await TaskService.deleteTask(target.id);
+      if (selectedId === target.id) selectedId = null;
+      pendingDelete = null;
+      setToast(`已永久删除「${target.name}」`);
+      await refresh();
+    } catch (err) {
+      setToast(String(err), true);
+    } finally {
+      deleting = false;
     }
   }
 
   async function pauseAll() {
     batchBusy = true;
     try {
-      await MonitorService.pauseAllEvents();
-      setToast("已暂停全部监控");
+      await TaskService.pauseAllTasks();
+      setToast("已暂停全部定时任务");
       await refresh();
-    } catch (error) {
-      setToast(String(error), true);
+    } catch (err) {
+      setToast(String(err), true);
     } finally {
       batchBusy = false;
     }
@@ -378,98 +353,94 @@
   async function resumeAll() {
     batchBusy = true;
     try {
-      await MonitorService.resumeAllEvents();
-      setToast("已恢复全部监控");
+      await TaskService.resumeAllTasks();
+      setToast("已恢复全部定时任务");
       await refresh();
-    } catch (error) {
-      setToast(String(error), true);
+    } catch (err) {
+      setToast(String(err), true);
     } finally {
       batchBusy = false;
     }
   }
 
-  async function restore(event: Event) {
-    try {
-      await MonitorService.restoreEvent(event.id);
-      setToast(`已恢复「${event.name}」`);
-      await refresh();
-    } catch (error) {
-      setToast(String(error), true);
+  function formatInterval(sec: number) {
+    if (!sec) return "—";
+    if (sec < 60) return `每 ${sec} 秒`;
+    if (sec % 3600 === 0) return `每 ${sec / 3600} 小时`;
+    if (sec % 60 === 0) return `每 ${sec / 60} 分钟`;
+    return `每 ${sec} 秒`;
+  }
+
+  function formatSchedule(task: Task) {
+    switch (task.schedule.kind) {
+      case "manual":
+        return "仅手动";
+      case "once":
+        return "单次";
+      case "cron":
+        return `Cron ${task.schedule.cronExpr}`;
+      default:
+        return formatInterval(task.schedule.everySeconds);
     }
   }
 
-  async function confirmDelete() {
-    if (!pendingDelete || deleting) return;
-    const target = pendingDelete;
-    deleting = true;
-    try {
-      await MonitorService.deleteEvent(target.id);
-      if (selectedId === target.id) {
-        selectedId = null;
-      }
-      pendingDelete = null;
-      setToast(`已删除「${target.name}」`);
-      await refresh();
-    } catch (error) {
-      setToast(String(error), true);
-    } finally {
-      deleting = false;
-    }
-  }
-
-  function formatInterval(seconds: number) {
-    if (!seconds || seconds < 60) return `每 ${seconds || 1} 秒`;
-    if (seconds % 86400 === 0) return `每 ${seconds / 86400} 天`;
-    if (seconds % 3600 === 0) return `每 ${seconds / 3600} 小时`;
-    if (seconds % 60 === 0) return `每 ${seconds / 60} 分钟`;
-    const mins = Math.floor(seconds / 60);
-    const rem = seconds % 60;
-    return `每 ${mins} 分 ${rem} 秒`;
+  function runtimeBadge(rt: string): { label: string; cls: string } {
+    if (rt === "python") return { label: "PY", cls: "py" };
+    if (rt === "binary") return { label: "BIN", cls: "bin" };
+    return { label: "SH", cls: "sh" };
   }
 
   function formatTime(value: string) {
-    if (!value || value.startsWith("0001")) return "未运行";
-    return new Date(value).toLocaleString([], {
-      month: "numeric",
-      day: "numeric",
-      hour: "2-digit",
-      minute: "2-digit",
-    });
+    if (!value || value.startsWith("0001-")) return "尚未运行";
+    const d = new Date(value);
+    if (Number.isNaN(d.getTime())) return "尚未运行";
+    return d.toLocaleTimeString("zh-CN", { hour12: false });
   }
 
-  function formatNextRun(event: Event) {
-    if (event.status !== "active" || !event.nextRunAt || event.nextRunAt.startsWith("0001")) {
+  function formatNextRun(task: Task) {
+    if (task.status !== "active" || task.schedule.kind === "manual" || !task.nextRunAt || task.nextRunAt.startsWith("0001-")) {
       return "";
     }
-    const diffSec = Math.max(0, Math.round((new Date(event.nextRunAt).getTime() - Date.now()) / 1000));
-    if (diffSec < 60) return `${diffSec} 秒后`;
-    if (diffSec < 3600) return `${Math.round(diffSec / 60)} 分钟后`;
-    return `下次 ${formatTime(event.nextRunAt)}`;
+    const ms = new Date(task.nextRunAt).getTime() - Date.now();
+    if (Number.isNaN(ms)) return "";
+    if (ms <= 0) return "即将运行";
+    const sec = Math.ceil(ms / 1000);
+    if (sec < 60) return `${sec} 秒后`;
+    const min = Math.ceil(sec / 60);
+    if (min < 60) return `${min} 分钟后`;
+    const hr = Math.floor(min / 60);
+    return `${hr} 小时后`;
   }
 
-  type StatusIcon = "dot" | "check" | "x" | "pause" | "archive";
-  function statusInfo(event: Event): { icon: StatusIcon; cls: string; label: string } {
-    if (event.isRunning) return { icon: "dot", cls: "running", label: "运行中" };
-    switch (event.status) {
-      case "active":
-        return event.lastStatus === "error"
-          ? { icon: "x", cls: "error", label: "最近出错" }
-          : { icon: "dot", cls: "active", label: "监控中" };
-      case "matched_stopped":
-        return { icon: "check", cls: "matched", label: "已匹配并停止" };
-      case "completed":
-        return { icon: "check", cls: "", label: "已完成" };
-      case "error_paused":
-        return { icon: "x", cls: "error", label: "错误已暂停" };
-      case "archived":
-        return { icon: "archive", cls: "", label: "已归档" };
-      default:
-        return { icon: "pause", cls: "", label: "已暂停" };
+  function channelShort(c: string) {
+    if (c === "telegram") return "Telegram";
+    if (c === "bark") return "Bark";
+    if (c === "webhook") return "Webhook";
+    if (c === "email") return "邮箱";
+    return c;
+  }
+
+  type StatusIcon = "dot" | "check" | "pause" | "x" | "archive" | "play";
+  function statusInfo(task: Task): { icon: StatusIcon; cls: string; label: string } {
+    if (task.isRunning) return { icon: "dot", cls: "running", label: "运行中" };
+    if (task.status === "archived") return { icon: "archive", cls: "", label: "已归档" };
+    if (task.status === "error_paused") return { icon: "x", cls: "error", label: "错误已暂停" };
+    if (task.status === "matched_stopped") return { icon: "check", cls: "matched", label: "已命中停止" };
+    if (task.status === "completed") return { icon: "check", cls: "", label: "已完成" };
+    if (task.schedule.kind === "manual") {
+      if (task.lastStatus === "error") return { icon: "x", cls: "error", label: "上次失败" };
+      return { icon: "play", cls: "", label: "手动" };
     }
+    if (task.status === "active") {
+      if (task.lastStatus === "error") return { icon: "x", cls: "error", label: "上次失败" };
+      if (task.lastStatus === "matched") return { icon: "check", cls: "matched", label: "已命中" };
+      return { icon: "dot", cls: "active", label: "定时中" };
+    }
+    return { icon: "pause", cls: "", label: "已暂停" };
   }
 </script>
 
-<svelte:head><title>Event Monitor</title></svelte:head>
+<svelte:head><title>TaskPod</title></svelte:head>
 <svelte:window
   on:dragenter={onDragEnter}
   on:dragover={onDragOver}
@@ -483,17 +454,17 @@
       <span class="brand-mark" aria-hidden="true">
         <Icons name="logo" size={18} />
       </span>
-      event monitor
+      taskpod
     </div>
 
     <nav class="nav" aria-label="主导航">
       <button aria-pressed={view === "active"} on:click={() => switchView("active")}>
-        监控中
-        {#if activeEvents.length > 0}<span class="nav-count num">{activeEvents.length}</span>{/if}
+        任务
+        {#if activeTasks.length > 0}<span class="nav-count num">{activeTasks.length}</span>{/if}
       </button>
       <button aria-pressed={view === "archived"} on:click={() => switchView("archived")}>
         已归档
-        {#if archivedEvents.length > 0}<span class="nav-count num">{archivedEvents.length}</span>{/if}
+        {#if archivedTasks.length > 0}<span class="nav-count num">{archivedTasks.length}</span>{/if}
       </button>
     </nav>
 
@@ -520,9 +491,9 @@
       >
         <Icons name="settings" size={16} />
       </button>
-      <button class="primary" title="导入事件 (⌘I)" on:click={() => openImportModal()}>
+      <button class="primary" title="新建或导入任务 (⌘N)" on:click={() => openCreateModal("script")}>
         <Icons name="plus" size={14} />
-        导入
+        新建
       </button>
     </div>
   </header>
@@ -530,7 +501,7 @@
 
 <main class="shell">
   {#if view === "active"}
-    <section class="kpi-grid" aria-label="监控状态统计">
+    <section class="kpi-grid" aria-label="任务状态统计">
       {#each stats as stat}
         {@const failed = stat.filter === "error" && summary.errorCount > 0}
         <button
@@ -550,7 +521,7 @@
     </section>
   {/if}
 
-  {#if viewEvents.length > 0}
+  {#if viewTasks.length > 0}
     <section class="control-bar">
       <div class="search-box">
         <span class="search-icon" aria-hidden="true">
@@ -559,8 +530,8 @@
         <input
           type="text"
           bind:value={searchQuery}
-          placeholder="搜索事件或脚本…"
-          aria-label="搜索事件"
+          placeholder="搜索任务、脚本或类型…"
+          aria-label="搜索任务"
         />
         {#if searchQuery}
           <button
@@ -603,10 +574,10 @@
     </section>
   {/if}
 
-  {#if visibleEvents.length === 0}
+  {#if visibleTasks.length === 0}
     <section class="card empty">
-      {#if viewEvents.length > 0}
-        <p class="empty-title">没有匹配的事件</p>
+      {#if viewTasks.length > 0}
+        <p class="empty-title">没有匹配的任务</p>
         <button
           class="secondary"
           on:click={() => {
@@ -617,28 +588,35 @@
           清除筛选
         </button>
       {:else if view === "active"}
-        <p class="empty-title">还没有监控事件</p>
-        <p class="empty-hint">将脚本或 .zip 事件包拖到这里，开始监控</p>
-        <button class="secondary" on:click={() => openImportModal()}>
-          <Icons name="plus" size={14} />
-          导入事件
-        </button>
+        <p class="empty-title">还没有任务</p>
+        <p class="empty-hint">拖入 Shell / Python / 二进制 / .zip 包，或直接新建脚本</p>
+        <div class="inline-actions" style="justify-content: center; margin-top: 8px; margin-bottom: 0;">
+          <button class="primary" on:click={() => openCreateModal("script")}>
+            <Icons name="plus" size={14} />
+            新建脚本
+          </button>
+          <button class="secondary" on:click={() => openCreateModal("import")}>
+            <Icons name="upload" size={14} />
+            导入文件
+          </button>
+        </div>
       {:else}
-        <p class="empty-title">暂无归档事件</p>
+        <p class="empty-title">暂无归档任务</p>
       {/if}
     </section>
   {:else}
     <section class="card">
-      {#each visibleEvents as event (event.id)}
-        {@const st = statusInfo(event)}
-        {@const nextText = formatNextRun(event)}
+      {#each visibleTasks as task (task.id)}
+        {@const st = statusInfo(task)}
+        {@const rt = runtimeBadge(task.runtime)}
+        {@const nextText = formatNextRun(task)}
         <article
           class="event-row"
           class:archived-row={view === "archived"}
-          class:selected={selectedId === event.id}
+          class:selected={selectedId === task.id}
         >
           <div class="status-mark {st.cls}" title={st.label} aria-label={st.label}>
-            {#if event.isRunning}
+            {#if task.isRunning}
               <svg class="spinner-svg" viewBox="0 0 16 16" fill="none" aria-hidden="true">
                 <circle
                   class="spinner-ring"
@@ -656,57 +634,62 @@
             {/if}
           </div>
 
-          <button class="event-copy" on:click={() => (selectedId = event.id)}>
+          <button class="event-copy" on:click={() => (selectedId = task.id)}>
             <div class="event-title-line">
-              <span class="event-name">{event.name}</span>
-              <span class="event-entry mono">{event.fileName}</span>
+              <span class="runtime-tag {rt.cls}">{rt.label}</span>
+              <span class="event-name">{task.name}</span>
+              <span class="event-entry mono">{task.fileName}</span>
             </div>
             <div class="event-meta num">
-              <span>{event.schedule.kind === "once" ? "一次性" : formatInterval(event.schedule.everySeconds)}</span>
+              <span>{formatSchedule(task)}</span>
               <span>{st.label}</span>
               {#if nextText}<span>{nextText}</span>{/if}
-              <span>{event.runCount} 次</span>
-              {#if event.notifyChannels && event.notifyChannels.length > 0}
-                <span>{event.notifyChannels.map((c) => (c === "telegram" ? "Telegram" : "Bark")).join(" / ")}</span>
+              <span>{task.runCount} 次</span>
+              {#if task.notifyChannels && task.notifyChannels.length > 0}
+                <span>{task.notifyChannels.map(channelShort).join(" / ")}</span>
               {/if}
             </div>
           </button>
 
           <div class="result">
-            {#if event.lastStatus === "error" && event.lastError}
-              <strong class="err-text selectable" title={event.lastError}>✕ {event.lastError}</strong>
+            {#if task.lastStatus === "error" && task.lastError}
+              <strong class="err-text selectable" title={task.lastError}>✕ {task.lastError}</strong>
             {:else}
-              <strong class="selectable" title={event.lastSummary || ""}>
-                {event.lastSummary || "等待首次运行"}
+              <strong class="selectable" title={task.lastSummary || ""}>
+                {task.lastSummary || "等待首次运行"}
               </strong>
             {/if}
-            <small class="num">{formatTime(event.lastRunAt)}</small>
+            <small class="num">{formatTime(task.lastRunAt)}</small>
           </div>
 
           {#if view === "active"}
             <button
               class="text-button"
-              disabled={event.isRunning}
+              disabled={task.isRunning}
               title="立即运行"
-              on:click={() => run(event)}
+              on:click={() => run(task)}
             >
               <Icons name="play" size={12} />
-              {event.isRunning ? "运行中" : "运行"}
+              {task.isRunning ? "运行中" : "运行"}
             </button>
-            <button
-              class="toggle"
-              class:on={event.status === "active"}
-              aria-label={event.status === "active" ? "暂停监控" : "启用监控"}
-              aria-pressed={event.status === "active"}
-              on:click={() => toggle(event)}
-            >
-              <span></span>
-            </button>
+            {#if task.schedule.kind !== "manual"}
+              <button
+                class="toggle"
+                class:on={task.status === "active"}
+                aria-label={task.status === "active" ? "暂停定时" : "启用定时"}
+                aria-pressed={task.status === "active"}
+                on:click={() => toggle(task)}
+              >
+                <span></span>
+              </button>
+            {:else}
+              <span style="width: 34px;"></span>
+            {/if}
           {:else}
             <div class="row-actions">
-              <button class="text-button" on:click={() => (selectedId = event.id)}>查看</button>
-              <button class="secondary" on:click={() => restore(event)}>恢复</button>
-              <button class="text-button danger" on:click={() => (pendingDelete = event)}>删除</button>
+              <button class="text-button" on:click={() => (selectedId = task.id)}>查看</button>
+              <button class="secondary" on:click={() => restore(task)}>恢复</button>
+              <button class="text-button danger" on:click={() => (pendingDelete = task)}>删除</button>
             </div>
           {/if}
         </article>
@@ -731,161 +714,33 @@
   <div class="drop-overlay" aria-hidden="true">
     <div class="drop-card">
       <Icons name="upload" size={24} />
-      <strong>松开以导入事件</strong>
-      <span>支持 .zip 事件包或单个脚本文件</span>
+      <strong>松开以导入任务</strong>
+      <span>支持 Shell / Python / 二进制文件或 .zip 任务包</span>
     </div>
   </div>
 {/if}
 
-<input
-  bind:this={fileInput}
-  hidden
-  type="file"
-  accept=".zip,.sh,.py,.js,.ts,.command,.txt,*/*"
-  on:change={onFileInputChange}
-/>
-
-{#if showImportModal}
-  <div
-    class="backdrop modal-center"
-    role="presentation"
-    on:click={(e) => e.currentTarget === e.target && closeImportModal()}
-  >
-    <div class="dialog compact" role="dialog" aria-modal="true" aria-label="导入事件">
-      <div class="pane-header">
-        <div class="pane-header-title">
-          <h2>导入监控事件</h2>
-        </div>
-        <button class="icon-button" aria-label="关闭" disabled={busy} on:click={closeImportModal}>
-          <Icons name="close" size={15} />
-        </button>
-      </div>
-      <div class="pane-body">
-        <div class="notice warning">
-          <span class="notice-icon"><Icons name="alert" size={14} /></span>
-          <div class="notice-body">
-            脚本将在本机直接执行并可访问本地文件与网络，请仅导入信任的脚本或事件包。
-          </div>
-        </div>
-
-        {#if pendingImportFile}
-          <div class="drop-file-chip">
-            <div class="drop-file-info">
-              <Icons name="file-text" size={14} />
-              <span class="mono">{pendingImportFile.name}</span>
-            </div>
-            <button
-              class="text-button"
-              disabled={busy}
-              on:click={() => (pendingImportFile = null)}
-            >
-              更换
-            </button>
-          </div>
-        {/if}
-
-        <label class="check-row" style="margin-bottom: 16px;">
-          <input type="checkbox" bind:checked={trustConfirmed} />
-          我信任此本地脚本，了解它将在本机运行
-        </label>
-
-        <div class="inline-actions" style="margin-bottom: 0;">
-          {#if pendingImportFile}
-            <button
-              class="primary"
-              disabled={!trustConfirmed || busy}
-              on:click={() => pendingImportFile && importSelectedFile(pendingImportFile)}
-            >
-              <Icons name="plus" size={14} />
-              {busy ? "导入中…" : "确认导入"}
-            </button>
-          {:else}
-            <button
-              class="primary"
-              disabled={!trustConfirmed || busy}
-              on:click={() => fileInput?.click()}
-            >
-              <Icons name="plus" size={14} />
-              {busy ? "导入中…" : "选择脚本或 .zip"}
-            </button>
-            <button
-              class="secondary"
-              disabled={!trustConfirmed || busy}
-              on:click={importDirectory}
-            >
-              <Icons name="folder" size={14} />
-              选择目录…
-            </button>
-          {/if}
-        </div>
-      </div>
-      <div class="pane-footer">
-        <span class="hint">文件会复制到应用目录，默认暂停</span>
-        <button class="secondary" disabled={busy} on:click={closeImportModal}>取消</button>
-      </div>
-    </div>
-  </div>
-{/if}
-
-{#if selected}
-  <EventDrawer
-    event={selected}
-    {settings}
-    on:close={() => (selectedId = null)}
-    on:updated={(e) => {
-      setToast(e.detail);
-      refresh();
-    }}
-    on:requestDelete={(e) => {
-      pendingDelete = e.detail;
-    }}
-    on:openSettings={(e) => {
-      openSettings(e.detail || "notify");
-    }}
+{#if showCreateModal}
+  <CreateTaskModal
+    initialTab={createModalTab}
+    pendingFile={pendingDropFile}
+    on:close={closeCreateModal}
+    on:created={(e) => onTaskCreated(e.detail)}
   />
 {/if}
 
-{#if pendingDelete}
-  <div
-    class="backdrop modal-center"
-    role="presentation"
-    on:click={(e) => !deleting && e.currentTarget === e.target && (pendingDelete = null)}
-  >
-    <div class="dialog compact" role="dialog" aria-modal="true" aria-label="确认彻底删除">
-      <div class="pane-header">
-        <div class="pane-header-title">
-          <h2>彻底删除「{pendingDelete.name}」？</h2>
-        </div>
-        <button
-          class="icon-button"
-          aria-label="关闭"
-          disabled={deleting}
-          on:click={() => (pendingDelete = null)}
-        >
-          <Icons name="close" size={15} />
-        </button>
-      </div>
-      <div class="pane-body">
-        <div class="notice error" style="margin-bottom: 0;">
-          <span class="notice-icon"><Icons name="x" size={14} /></span>
-          <div class="notice-body">
-            应用内脚本副本、运行日志与通知历史将被永久清除，无法撤销。原始文件不受影响。
-          </div>
-        </div>
-      </div>
-      <div class="pane-footer">
-        <span></span>
-        <div class="footer-group">
-          <button class="secondary" disabled={deleting} on:click={() => (pendingDelete = null)}>
-            取消
-          </button>
-          <button class="danger-button" disabled={deleting} on:click={confirmDelete}>
-            {deleting ? "删除中…" : "彻底删除"}
-          </button>
-        </div>
-      </div>
-    </div>
-  </div>
+{#if selected}
+  <TaskDrawer
+    task={selected}
+    {settings}
+    on:close={() => (selectedId = null)}
+    on:updated={async (e) => {
+      if (e.detail) setToast(e.detail);
+      await refresh();
+    }}
+    on:requestDelete={(e) => (pendingDelete = e.detail)}
+    on:openSettings={(e) => openSettings(e.detail)}
+  />
 {/if}
 
 {#if showSettings && settings}
@@ -896,9 +751,11 @@
     on:previewTheme={(e) => applyTheme(e.detail)}
     on:saved={(e) => {
       settings = e.detail;
-      applyTheme(settings.theme);
+      applyTheme(e.detail.theme);
+      setToast("设置已保存");
     }}
     on:checkUpdate={() => {
+      closeSettings();
       openUpdateDialog(true);
     }}
   />
@@ -909,7 +766,38 @@
     initialInfo={updateInfo}
     autoCheck={updateAutoCheck}
     bind:installing={updateInstalling}
-    on:close={() => (showUpdateDialog = false)}
     on:checked={(e) => (updateInfo = e.detail)}
+    on:close={() => (showUpdateDialog = false)}
   />
+{/if}
+
+{#if pendingDelete}
+  <div
+    class="backdrop modal-center"
+    role="presentation"
+    on:click={(e) => e.currentTarget === e.target && !deleting && (pendingDelete = null)}
+  >
+    <div class="dialog compact" role="dialog" aria-modal="true" aria-label="永久删除任务">
+      <div class="pane-header">
+        <h2>永久删除任务</h2>
+        <button class="icon-button" aria-label="关闭" disabled={deleting} on:click={() => (pendingDelete = null)}>
+          <Icons name="close" size={16} />
+        </button>
+      </div>
+      <div class="pane-body">
+        <p style="margin: 0; font-size: 13px; color: var(--fg-2);">
+          确定永久删除「<strong>{pendingDelete.name}</strong>」及其运行历史与日志？此操作不可撤销。
+        </p>
+      </div>
+      <div class="pane-footer">
+        <span></span>
+        <div class="footer-group">
+          <button class="secondary" disabled={deleting} on:click={() => (pendingDelete = null)}>取消</button>
+          <button class="danger-button" disabled={deleting} on:click={confirmDelete}>
+            {deleting ? "删除中…" : "确认删除"}
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
 {/if}

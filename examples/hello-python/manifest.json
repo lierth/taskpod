@@ -1,0 +1,15 @@
+{
+  "schema_version": 2,
+  "name": "Counter Monitor (Python)",
+  "description": "Demonstrates stateful JSON protocol mode with Python.",
+  "version": "1.0.0",
+  "entry": "run.py",
+  "runtime": "python",
+  "output_mode": "protocol",
+  "timeout_seconds": 15,
+  "default_schedule": {
+    "kind": "interval",
+    "every_seconds": 300
+  },
+  "default_notify_events": ["matched", "failure"]
+}

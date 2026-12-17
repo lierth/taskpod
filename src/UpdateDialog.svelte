@@ -1,7 +1,7 @@
 <script lang="ts">
   import { createEventDispatcher, onDestroy, onMount } from "svelte";
   import Icons from "./Icons.svelte";
-  import { MonitorService, type UpdateInfo, type UpdateProgress } from "./mygo";
+  import { TaskService, type UpdateInfo, type UpdateProgress } from "./mygo";
 
   export let initialInfo: UpdateInfo | null = null;
   export let autoCheck = true;
@@ -28,7 +28,7 @@
 
   onMount(async () => {
     try {
-      currentVersion = await MonitorService.getAppVersion();
+      currentVersion = await TaskService.getAppVersion();
     } catch {
       // Ignore.
     }
@@ -52,7 +52,7 @@
     checking = true;
     errorMsg = "";
     try {
-      info = await MonitorService.checkForUpdate();
+      info = await TaskService.checkForUpdate();
       currentVersion = info.currentVersion;
       dispatch("checked", info);
     } catch (err) {
@@ -77,7 +77,7 @@
 
     pollTimer = setInterval(async () => {
       try {
-        progress = await MonitorService.getUpdateProgress();
+        progress = await TaskService.getUpdateProgress();
         if (progress.stage === "error" || progress.stage === "done" || progress.stage === "restarting") {
           stopPolling();
         }
@@ -87,8 +87,8 @@
     }, 200);
 
     try {
-      await MonitorService.installUpdate();
-      progress = await MonitorService.getUpdateProgress();
+      await TaskService.installUpdate();
+      progress = await TaskService.getUpdateProgress();
     } catch (err) {
       errorMsg = String(err);
       stopPolling();
@@ -98,7 +98,7 @@
 
   async function openInBrowser() {
     try {
-      await MonitorService.openReleaseURL(info?.releaseUrl || "");
+      await TaskService.openReleaseURL(info?.releaseUrl || "");
     } catch (err) {
       errorMsg = String(err);
     }

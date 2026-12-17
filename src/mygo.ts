@@ -16,6 +16,12 @@ export interface AppSettings {
   proxyPassword: string;
   launchAtLogin: boolean;
   showInMenuBar: boolean;
+  /** e.g. /bin/zsh */
+  defaultShell: string;
+  /** optional override; auto-detected when empty */
+  defaultPython: string;
+  /** colon-separated extra PATH entries */
+  extraPath: string;
   defaultTimeoutSec: number;
   defaultMaxRetries: number;
   maxConcurrency: number;
@@ -27,16 +33,52 @@ export interface AppSettings {
   /** "active" | "timeSensitive" | "passive" */
   barkLevel: string;
   barkGroup: string;
+  webhookUrl: string;
+  webhookSecret: string;
+  /** optional "Header: Value" lines or JSON object */
+  webhookHeaders: string;
+  emailSmtpHost: string;
+  emailSmtpPort: number;
+  emailUsername: string;
+  emailPassword: string;
+  emailFrom: string;
+  /** comma-separated recipient emails */
+  emailTo: string;
+  /** "tls" | "starttls" | "none" */
+  emailTlsMode: string;
   systemNotify: boolean;
   autoCheckUpdates: boolean;
+}
+
+/** CreateTaskInput holds parameters for creating an inline script or linking a local binary/script. */
+export interface CreateTaskInput {
+  name: string;
+  description: string;
+  /** "shell" | "python" | "binary" */
+  runtime: string;
+  /** optional override */
+  interpreter: string;
+  /** for inline shell/python creation */
+  scriptContent: string;
+  /** for linked local binary/script */
+  binaryPath: string;
+  args: string[];
+  workingDir: string;
+  /** "auto" | "plain" | "protocol" */
+  outputMode: string;
+  /** "interval" | "cron" | "once" | "manual" */
+  scheduleKind: string;
+  everySeconds: number;
+  cronExpr: string;
+  startAt: string;
 }
 
 /** DeliveryRecord tracks one notification attempt for one channel. */
 export interface DeliveryRecord {
   id: string;
   runId: string;
-  eventId: string;
-  /** "telegram" | "bark" */
+  taskId: string;
+  /** "telegram" | "bark" | "webhook" | "email" */
   channel: string;
   /** "pending" | "sent" | "failed" */
   status: string;
@@ -49,63 +91,26 @@ export interface DeliveryRecord {
   updatedAt: string;
 }
 
-/** Event combines event metadata, configuration, and current runtime state. */
-export interface Event {
-  id: string;
-  name: string;
-  description: string;
-  version: string;
-  fileName: string;
-  packageDir: string;
-  scriptPath: string;
-  /** "shell" | "executable" */
-  runtime: string;
-  status: string;
-  schedule: Schedule;
-  /** "stop" | "continue" */
-  onMatch: string;
-  /** "retry" | "continue" | "pause" */
-  onError: string;
-  errorThreshold: number;
-  timeoutSecond: number;
-  /** ["telegram", "bark"] */
-  notifyChannels: string[];
-  /** "first_match" | "on_change" | "every_match" */
-  notifyPolicy: string;
-  notifyCooldownSeconds: number;
-  configJson: string;
-  readme: string;
-  createdAt: string;
-  archivedAt: string;
-  /** Runtime state (persisted in event_state table). */
-  nextRunAt: string;
-  lastRunAt: string;
-  runCount: number;
-  consecutiveErrors: number;
-  lastStatus: string;
-  lastSummary: string;
-  lastFingerprint: string;
-  lastNotifiedFingerprint: string;
-  lastNotifiedAt: string;
-  lastStateJson: string;
-  lastDataJson: string;
-  lastError: string;
-  isRunning: boolean;
+/** EnvVar defines one task-scoped environment variable. */
+export interface EnvVar {
+  key: string;
+  value: string;
+  secret: boolean;
 }
 
-/** ExportResult holds a zipped event package (never contains settings/tokens). */
+/** ExportResult holds a zipped task package encoded as base64 for browser download. */
 export interface ExportResult {
   fileName: string;
   contentBase64: string;
 }
 
-/** RunRecord captures one execution of an event script. */
+/** RunRecord captures one execution of a task. */
 export interface RunRecord {
   id: string;
-  eventId: string;
+  taskId: string;
   startedAt: string;
   finishedAt: string;
-  /** "matched" | "not_matched" | "error" */
+  /** "success" | "matched" | "not_matched" | "error" */
   status: string;
   exitCode: number;
   summary: string;
@@ -116,76 +121,159 @@ export interface RunRecord {
   durationMs: number;
 }
 
-/** Schedule defines when an event should execute. */
+/** RuntimeInfo reports detected local runtime executables for UI hints. */
+export interface RuntimeInfo {
+  shell: string;
+  python: string;
+  uv: string;
+}
+
+/** Schedule defines when a task should execute. */
 export interface Schedule {
-  /** "once" | "interval" */
+  /** "interval" | "cron" | "once" | "manual" */
   kind: string;
   /** interval period in seconds */
   everySeconds: number;
+  /** 5-field cron expression for "cron" */
+  cronExpr: string;
   /** RFC3339 timestamp for "once" */
   startAt: string;
 }
 
-/** ScheduleSettings holds user-editable event settings. */
-export interface ScheduleSettings {
+/** SystemProxyInfo reports the currently effective system or environment proxy. */
+export interface SystemProxyInfo {
+  enabled: boolean;
+  /** "system" | "env" | "direct" */
+  source: string;
+  httpProxy: string;
+  httpsProxy: string;
+  socksProxy: string;
+  pacUrl: string;
+}
+
+/** Task combines task metadata, runtime configuration, schedule, notifications, and live state. */
+export interface Task {
+  id: string;
   name: string;
   description: string;
+  version: string;
+  fileName: string;
+  packageDir: string;
+  scriptPath: string;
+  externalPath: boolean;
+  /** "shell" | "python" | "binary" */
+  runtime: string;
+  /** optional interpreter override (e.g. "/bin/bash", "uv run") */
+  interpreter: string;
+  args: string[];
+  env: EnvVar[];
+  workingDir: string;
+  /** "auto" | "plain" | "protocol" */
+  outputMode: string;
+  status: string;
+  schedule: Schedule;
+  /** "stop" | "continue" */
+  onMatch: string;
+  /** "retry" | "continue" | "pause" */
+  onError: string;
+  errorThreshold: number;
+  timeoutSecond: number;
+  /** ["telegram", "bark", "webhook", "email"] */
+  notifyChannels: string[];
+  /** ["failure", "success", "matched", "output_change"] */
+  notifyEvents: string[];
+  /** "first_match" | "on_change" | "every_match" */
+  notifyPolicy: string;
+  notifyCooldownSeconds: number;
+  configJson: string;
+  readme: string;
+  createdAt: string;
+  archivedAt: string;
+  /** Runtime state (persisted in task_state table). */
+  nextRunAt: string;
+  lastRunAt: string;
+  runCount: number;
+  consecutiveErrors: number;
+  /** "success" | "matched" | "not_matched" | "error" */
+  lastStatus: string;
+  lastSummary: string;
+  lastFingerprint: string;
+  lastOutputHash: string;
+  lastNotifiedFingerprint: string;
+  lastNotifiedAt: string;
+  lastStateJson: string;
+  lastDataJson: string;
+  lastError: string;
+  isRunning: boolean;
+}
+
+/** TaskSettings holds user-editable settings for an existing task. */
+export interface TaskSettings {
+  name: string;
+  description: string;
+  runtime: string;
+  interpreter: string;
+  args: string[];
+  env: EnvVar[];
+  workingDir: string;
+  outputMode: string;
   kind: string;
   everySeconds: number;
+  cronExpr: string;
   startAt: string;
   onMatch: string;
   onError: string;
   errorThreshold: number;
   timeoutSecond: number;
   notifyChannels: string[];
+  notifyEvents: string[];
   notifyPolicy: string;
   notifyCooldownSeconds: number;
   configJson: string;
 }
 
-/** TestScriptResult returns the full dry-run output of an event script. */
-export interface TestScriptResult {
+/** TestTaskResult holds the output of a dry-run test execution. */
+export interface TestTaskResult {
   status: string;
   exitCode: number;
   summary: string;
   error: string;
   fingerprint: string;
-  stateJson: string;
-  dataJson: string;
   stdoutExcerpt: string;
   stderrExcerpt: string;
   durationMs: number;
 }
 
-/** TraySummary summarizes live counts for the menu bar and header. */
+/** TraySummary summarizes task states for the menu bar and dashboard. */
 export interface TraySummary {
   activeCount: number;
   runningCount: number;
   matchedCount: number;
   errorCount: number;
   pausedCount: number;
+  manualCount: number;
+  totalCount: number;
 }
 
-/** UpdateInfo describes the result of checking GitHub Releases for a newer version. */
+/** UpdateInfo describes the latest GitHub Release compared to the running version. */
 export interface UpdateInfo {
   currentVersion: string;
   latestVersion: string;
   hasUpdate: boolean;
+  canSelfUpdate: boolean;
   releaseName: string;
   releaseNotes: string;
   releaseUrl: string;
   publishedAt: string;
   assetName: string;
-  downloadUrl: string;
   assetSize: number;
-  sumsUrl: string;
-  canAutoInstall: boolean;
-  cannotInstallReason: string;
+  downloadUrl: string;
+  checksumsUrl: string;
 }
 
-/** UpdateProgress reports live progress during one-click download and installation. */
+/** UpdateProgress reports download and installation progress for the UI. */
 export interface UpdateProgress {
-  /** "idle" | "checking" | "downloading" | "verifying" | "installing" | "restarting" | "done" | "error" */
+  /** "idle" | "downloading" | "verifying" | "extracting" | "installing" | "relaunching" | "error" */
   stage: string;
   percent: number;
   downloadedBytes: number;
@@ -196,44 +284,49 @@ export interface UpdateProgress {
 
 // ---- Services ----
 
-/** MonitorService is the core backend service bound to the Svelte UI via MyGo. */
-export const MonitorService = {
-  archiveEvent: bind<[string], void>("MonitorService.ArchiveEvent", (id: string) => [id]),
-  checkForUpdate: bind<[], UpdateInfo>("MonitorService.CheckForUpdate", () => []),
-  deleteEvent: bind<[string], void>("MonitorService.DeleteEvent", (id: string) => [id]),
-  exportEventPackage: bind<[string], ExportResult>("MonitorService.ExportEventPackage", (id: string) => [id]),
-  getAppVersion: bind<[], string>("MonitorService.GetAppVersion", () => []),
-  getSettings: bind<[], AppSettings>("MonitorService.GetSettings", () => []),
-  getSummary: bind<[], TraySummary>("MonitorService.GetSummary", () => []),
-  getUpdateProgress: bind<[], UpdateProgress>("MonitorService.GetUpdateProgress", () => []),
-  importDirectory: bind<[string], Event>("MonitorService.ImportDirectory", (dirPath: string) => [dirPath]),
-  importPackage: bind<[string, string], Event>("MonitorService.ImportPackage", (fileName: string, contentBase64: string) => [fileName, contentBase64]),
-  importScript: bind<[string, string], Event>("MonitorService.ImportScript", (fileName: string, contentBase64: string) => [fileName, contentBase64]),
-  installUpdate: bind<[], void>("MonitorService.InstallUpdate", () => []),
-  listDeliveries: bind<[string], DeliveryRecord[]>("MonitorService.ListDeliveries", (eventID: string) => [eventID]),
-  listEvents: bind<[], Event[]>("MonitorService.ListEvents", () => []),
-  listRuns: bind<[string], RunRecord[]>("MonitorService.ListRuns", (eventID: string) => [eventID]),
-  openEventFolder: bind<[string], void>("MonitorService.OpenEventFolder", (id: string) => [id]),
-  openReleaseURL: bind<[string], void>("MonitorService.OpenReleaseURL", (rawURL: string) => [rawURL]),
-  pauseAllEvents: bind<[], void>("MonitorService.PauseAllEvents", () => []),
-  pickAndImportDirectory: bind<[], Event>("MonitorService.PickAndImportDirectory", () => []),
-  /** ReadRunLog reads the saved, redacted full log file for a specific run record. */
-  readRunLog: bind<[string], string>("MonitorService.ReadRunLog", (runID: string) => [runID]),
-  /** ResetEventState clears persisted script state, cached data, fingerprint, and consecutive errors. */
-  resetEventState: bind<[string], Event>("MonitorService.ResetEventState", (id: string) => [id]),
-  restoreEvent: bind<[string], Event>("MonitorService.RestoreEvent", (id: string) => [id]),
-  resumeAllEvents: bind<[], void>("MonitorService.ResumeAllEvents", () => []),
-  retryDelivery: bind<[string], void>("MonitorService.RetryDelivery", (deliveryID: string) => [deliveryID]),
-  runEvent: bind<[string], void>("MonitorService.RunEvent", (id: string) => [id]),
-  setEventActive: bind<[string, boolean], Event>("MonitorService.SetEventActive", (id: string, active: boolean) => [id, active]),
-  shutdown: bind<[], void>("MonitorService.Shutdown", () => []),
-  /** TestEventScript executes the script once as a dry run without changing schedule, state, or notifications. */
-  testEventScript: bind<[string], TestScriptResult>("MonitorService.TestEventScript", (id: string) => [id]),
-  /** TestEventScriptWithConfig executes a dry run using an optional unsaved config JSON override. */
-  testEventScriptWithConfig: bind<[string, string], TestScriptResult>("MonitorService.TestEventScriptWithConfig", (id: string, configJSON: string) => [id, configJSON]),
-  testNotification: bind<[string], void>("MonitorService.TestNotification", (channel: string) => [channel]),
-  updateEventSettings: bind<[string, ScheduleSettings], Event>("MonitorService.UpdateEventSettings", (id: string, settings: ScheduleSettings) => [id, settings]),
-  updateSettings: bind<[AppSettings], AppSettings>("MonitorService.UpdateSettings", (next: AppSettings) => [next]),
+/** TaskService is the core backend service bound to the Svelte UI via MyGo. */
+export const TaskService = {
+  archiveTask: bind<[string], Task>("TaskService.ArchiveTask", (id: string) => [id]),
+  checkForUpdate: bind<[], UpdateInfo>("TaskService.CheckForUpdate", () => []),
+  /** CreateTask creates an inline Shell/Python script task or links an existing local binary/script. */
+  createTask: bind<[CreateTaskInput], Task>("TaskService.CreateTask", (input: CreateTaskInput) => [input]),
+  deleteTask: bind<[string], void>("TaskService.DeleteTask", (id: string) => [id]),
+  detectRuntimes: bind<[], RuntimeInfo>("TaskService.DetectRuntimes", () => []),
+  downloadAndInstallUpdate: bind<[], void>("TaskService.DownloadAndInstallUpdate", () => []),
+  exportTask: bind<[string], ExportResult>("TaskService.ExportTask", (id: string) => [id]),
+  getAppVersion: bind<[], string>("TaskService.GetAppVersion", () => []),
+  getRunLog: bind<[string], string>("TaskService.GetRunLog", (runID: string) => [runID]),
+  getSettings: bind<[], AppSettings>("TaskService.GetSettings", () => []),
+  getSummary: bind<[], TraySummary>("TaskService.GetSummary", () => []),
+  getSystemProxy: bind<[], SystemProxyInfo>("TaskService.GetSystemProxy", () => []),
+  getTask: bind<[string], Task>("TaskService.GetTask", (id: string) => [id]),
+  getTaskScript: bind<[string], string>("TaskService.GetTaskScript", (id: string) => [id]),
+  getUpdateProgress: bind<[], UpdateProgress>("TaskService.GetUpdateProgress", () => []),
+  importTaskDirectory: bind<[string], Task>("TaskService.ImportTaskDirectory", (dirPath: string) => [dirPath]),
+  /** ImportTaskFile imports a .zip task package or a single script/binary encoded as base64. */
+  importTaskFile: bind<[string, string], Task>("TaskService.ImportTaskFile", (fileName: string, contentBase64: string) => [fileName, contentBase64]),
+  listDeliveries: bind<[string, number], DeliveryRecord[]>("TaskService.ListDeliveries", (taskID: string, limit: number) => [taskID, limit]),
+  listRuns: bind<[string, number], RunRecord[]>("TaskService.ListRuns", (taskID: string, limit: number) => [taskID, limit]),
+  listTasks: bind<[], Task[]>("TaskService.ListTasks", () => []),
+  openExternalURL: bind<[string], void>("TaskService.OpenExternalURL", (rawURL: string) => [rawURL]),
+  openTaskFolder: bind<[string], void>("TaskService.OpenTaskFolder", (id: string) => [id]),
+  pauseAllTasks: bind<[], void>("TaskService.PauseAllTasks", () => []),
+  pickAndImportDirectory: bind<[], Task>("TaskService.PickAndImportDirectory", () => []),
+  /** PickLocalFile opens a native file chooser and returns the selected absolute file path. */
+  pickLocalFile: bind<[], string>("TaskService.PickLocalFile", () => []),
+  previewCron: bind<[string, number], string[]>("TaskService.PreviewCron", (expr: string, count: number) => [expr, count]),
+  resetTaskState: bind<[string], Task>("TaskService.ResetTaskState", (id: string) => [id]),
+  restoreTask: bind<[string], Task>("TaskService.RestoreTask", (id: string) => [id]),
+  resumeAllTasks: bind<[], void>("TaskService.ResumeAllTasks", () => []),
+  retryDelivery: bind<[string], void>("TaskService.RetryDelivery", (id: string) => [id]),
+  runTaskNow: bind<[string], void>("TaskService.RunTaskNow", (id: string) => [id]),
+  saveTaskScript: bind<[string, string], void>("TaskService.SaveTaskScript", (id: string, content: string) => [id, content]),
+  setTaskActive: bind<[string, boolean], Task>("TaskService.SetTaskActive", (id: string, active: boolean) => [id, active]),
+  shutdown: bind<[], void>("TaskService.Shutdown", () => []),
+  testNotification: bind<[string], void>("TaskService.TestNotification", (channel: string) => [channel]),
+  testTask: bind<[string, string], TestTaskResult>("TaskService.TestTask", (id: string, configJSON: string) => [id, configJSON]),
+  updateSettings: bind<[AppSettings], AppSettings>("TaskService.UpdateSettings", (cfg: AppSettings) => [cfg]),
+  updateTaskSettings: bind<[string, TaskSettings], Task>("TaskService.UpdateTaskSettings", (id: string, settings: TaskSettings) => [id, settings]),
 } as const;
 
 // ---- Events ----

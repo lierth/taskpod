@@ -1,10 +1,14 @@
 package main
 
 import (
+	"context"
 	"errors"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
+	"runtime"
 	"strings"
 	"time"
 
@@ -57,37 +61,29 @@ func buildHTTPClient(settings AppSettings, timeout time.Duration) (*http.Client,
 	}
 }
 
-// buildScriptEnv constructs child process environment variables with event metadata and proxy vars.
-func buildScriptEnv(baseEnv []string, eventID, runID string, settings AppSettings) []string {
-	if baseEnv == nil {
-		baseEnv = os.Environ()
+// isProxyEnv reports whether a KEY=VALUE env entry is a standard proxy variable.
+func isProxyEnv(entry string) bool {
+	k, _, ok := strings.Cut(entry, "=")
+	if !ok {
+		return false
 	}
-	stripKeys := map[string]bool{
-		"HTTP_PROXY":  true,
-		"HTTPS_PROXY": true,
-		"ALL_PROXY":   true,
-		"http_proxy":  true,
-		"https_proxy": true,
-		"all_proxy":   true,
+	switch strings.ToUpper(k) {
+	case "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY":
+		return true
+	default:
+		return false
 	}
-	env := make([]string, 0, len(baseEnv)+8)
-	for _, kv := range baseEnv {
-		if k, _, ok := strings.Cut(kv, "="); ok && stripKeys[k] {
-			continue
-		}
-		env = append(env, kv)
-	}
-	env = append(env,
-		"EVENT_MONITOR_EVENT_ID="+eventID,
-		"EVENT_MONITOR_RUN_ID="+runID,
-	)
+}
 
+// appendProxyEnv appends proxy environment variables matching settings.ProxyMode.
+func appendProxyEnv(env []string, settings AppSettings) []string {
 	switch settings.ProxyMode {
 	case "off":
+		return env
 	case "custom":
 		if u, err := resolveCustomProxyURL(settings); err == nil {
 			s := u.String()
-			env = append(env,
+			return append(env,
 				"HTTP_PROXY="+s,
 				"HTTPS_PROXY="+s,
 				"ALL_PROXY="+s,
@@ -96,6 +92,7 @@ func buildScriptEnv(baseEnv []string, eventID, runID string, settings AppSetting
 				"all_proxy="+s,
 			)
 		}
+		return env
 	default: // "system"
 		httpProxy := resolveSystemProxyString("http://example.com/")
 		httpsProxy := resolveSystemProxyString("https://example.com/")
@@ -112,8 +109,8 @@ func buildScriptEnv(baseEnv []string, eventID, runID string, settings AppSetting
 		if allProxy != "" {
 			env = append(env, "ALL_PROXY="+allProxy, "all_proxy="+allProxy)
 		}
+		return env
 	}
-	return env
 }
 
 func resolveSystemProxyString(target string) string {
@@ -126,4 +123,113 @@ func resolveSystemProxyString(target string) string {
 		return ""
 	}
 	return proxyURL.String()
+}
+
+func redactProxyURLString(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	return u.Redacted()
+}
+
+func hasEnvProxy() bool {
+	for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"} {
+		if strings.TrimSpace(os.Getenv(k)) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// parseScutilProxy extracts enabled HTTP/HTTPS/SOCKS/PAC proxies from macOS `scutil --proxy` output.
+func parseScutilProxy(output string) SystemProxyInfo {
+	kv := make(map[string]string)
+	for _, line := range strings.Split(output, "\n") {
+		line = strings.TrimSpace(line)
+		k, v, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		kv[strings.TrimSpace(k)] = strings.TrimSpace(v)
+	}
+	var info SystemProxyInfo
+	if kv["HTTPEnable"] == "1" && kv["HTTPProxy"] != "" {
+		host := kv["HTTPProxy"]
+		if port := kv["HTTPPort"]; port != "" && port != "0" {
+			host = net.JoinHostPort(host, port)
+		}
+		info.HTTPProxy = "http://" + host
+	}
+	if kv["HTTPSEnable"] == "1" && kv["HTTPSProxy"] != "" {
+		host := kv["HTTPSProxy"]
+		if port := kv["HTTPSPort"]; port != "" && port != "0" {
+			host = net.JoinHostPort(host, port)
+		}
+		info.HTTPSProxy = "http://" + host
+	}
+	if kv["SOCKSEnable"] == "1" && kv["SOCKSProxy"] != "" {
+		host := kv["SOCKSProxy"]
+		if port := kv["SOCKSPort"]; port != "" && port != "0" {
+			host = net.JoinHostPort(host, port)
+		}
+		info.SOCKSProxy = "socks5://" + host
+	}
+	if kv["ProxyAutoConfigEnable"] == "1" && kv["ProxyAutoConfigURLString"] != "" {
+		info.PACURL = kv["ProxyAutoConfigURLString"]
+	}
+	return info
+}
+
+func detectSystemProxy() SystemProxyInfo {
+	info := SystemProxyInfo{Source: "direct"}
+	envActive := hasEnvProxy()
+
+	if httpP := redactProxyURLString(resolveSystemProxyString("http://example.com/")); httpP != "" {
+		info.HTTPProxy = httpP
+	}
+	if httpsP := redactProxyURLString(resolveSystemProxyString("https://example.com/")); httpsP != "" {
+		info.HTTPSProxy = httpsP
+	}
+
+	if !envActive && runtime.GOOS == "darwin" {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		out, err := exec.CommandContext(ctx, "scutil", "--proxy").Output()
+		cancel()
+		if err == nil {
+			sc := parseScutilProxy(string(out))
+			if info.HTTPProxy == "" {
+				info.HTTPProxy = sc.HTTPProxy
+			}
+			if info.HTTPSProxy == "" {
+				info.HTTPSProxy = sc.HTTPSProxy
+			}
+			info.SOCKSProxy = sc.SOCKSProxy
+			info.PACURL = sc.PACURL
+		}
+	} else if envActive {
+		if allP := strings.TrimSpace(os.Getenv("ALL_PROXY")); allP != "" {
+			if strings.HasPrefix(strings.ToLower(allP), "socks") {
+				info.SOCKSProxy = redactProxyURLString(allP)
+			}
+		} else if allP := strings.TrimSpace(os.Getenv("all_proxy")); allP != "" {
+			if strings.HasPrefix(strings.ToLower(allP), "socks") {
+				info.SOCKSProxy = redactProxyURLString(allP)
+			}
+		}
+	}
+
+	info.Enabled = info.HTTPProxy != "" || info.HTTPSProxy != "" || info.SOCKSProxy != "" || info.PACURL != ""
+	if info.Enabled {
+		if envActive {
+			info.Source = "env"
+		} else {
+			info.Source = "system"
+		}
+	}
+	return info
 }

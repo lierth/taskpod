@@ -1,7 +1,0 @@
-{
-  "schema_version": 1,
-  "name": "示例监控",
-  "entry": "monitor",
-  "runtime": "shell",
-  "timeout_seconds": 10
-}

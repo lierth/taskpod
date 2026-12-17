@@ -18,14 +18,14 @@ import (
 	"time"
 )
 
-// MonitorService is the core backend service bound to the Svelte UI via MyGo.
-type MonitorService struct {
+// TaskService is the core backend service bound to the Svelte UI via MyGo.
+type TaskService struct {
 	mu              sync.Mutex
 	dataDir         string
 	logsDir         string
 	store           *Store
 	settings        AppSettings
-	events          map[string]Event
+	tasks           map[string]Task
 	running         map[string]bool
 	deliveryActive  map[string]bool
 	sem             chan struct{}
@@ -36,90 +36,107 @@ type MonitorService struct {
 	appVersion      string
 	bundlePath      string
 
-	updateMu            sync.Mutex
-	latestUpdate        *UpdateInfo
-	updateProgress      UpdateProgress
+	updateMu       sync.Mutex
+	latestUpdate   *UpdateInfo
+	updateProgress UpdateProgress
 
 	// Desktop hooks wired by main.go (nil in headless tests).
 	onStateChange func()
 	openPath      func(path string) error
 	openExternal  func(url string) error
 	pickDirectory func() (string, error)
+	pickFile      func() (string, error)
 	setLoginItem  func(enabled bool) error
 	notifyDesktop func(title, body string)
 	relaunchApp   func()
 }
 
-func newMonitorService() (*MonitorService, error) {
+func newTaskService() (*TaskService, error) {
 	dataDir, err := os.UserConfigDir()
 	if err != nil {
 		dataDir = "."
 	}
-	dataDir = filepath.Join(dataDir, "Event Monitor")
-	return newMonitorServiceWithDir(dataDir)
+	dataDir = filepath.Join(dataDir, "TaskPod")
+	return newTaskServiceWithDir(dataDir)
 }
 
-func newMonitorServiceWithDir(dataDir string) (*MonitorService, error) {
-	if err := os.MkdirAll(filepath.Join(dataDir, "events"), 0o700); err != nil {
+func newTaskServiceWithDir(dataDir string) (*TaskService, error) {
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return nil, err
 	}
 	logsDir := filepath.Join(dataDir, "logs")
 	if err := os.MkdirAll(logsDir, 0o700); err != nil {
 		return nil, err
 	}
-	store, err := openStore(filepath.Join(dataDir, "event-monitor.db"))
+	store, err := openStore(filepath.Join(dataDir, "taskpod.db"))
 	if err != nil {
 		return nil, err
 	}
 	ctx := context.Background()
-	store.migrateLegacyJSON(ctx, filepath.Join(dataDir, "events.json"))
-
-	settings := store.LoadAppSettings(ctx)
-
-	eventsList, err := store.LoadEvents(ctx)
+	settings, err := store.LoadSettings(ctx)
 	if err != nil {
 		_ = store.Close()
 		return nil, err
 	}
-	eventsMap := make(map[string]Event, len(eventsList))
-	for _, e := range eventsList {
-		// Ensure active events always have a valid next run after app restart.
-		if e.Status == StatusActive && e.NextRunAt.IsZero() {
-			e.NextRunAt = nextRun(e, time.Now())
-			_ = store.SaveEvent(ctx, e)
-		}
-		eventsMap[e.ID] = e
+	storedTasks, err := store.ListTasks(ctx)
+	if err != nil {
+		_ = store.Close()
+		return nil, err
 	}
-
+	tasks := make(map[string]Task, len(storedTasks))
+	now := time.Now()
+	for _, t := range storedTasks {
+		if t.Status == StatusActive && t.Schedule.Kind != "manual" && t.NextRunAt.IsZero() {
+			t.NextRunAt = nextRun(t, now)
+			_ = store.SaveTaskState(ctx, t)
+		}
+		tasks[t.ID] = t
+	}
 	maxConc := settings.MaxConcurrency
 	if maxConc <= 0 {
 		maxConc = 4
 	}
-
-	return &MonitorService{
+	return &TaskService{
 		dataDir:        dataDir,
 		logsDir:        logsDir,
 		store:          store,
 		settings:       settings,
-		events:         eventsMap,
-		running:        map[string]bool{},
-		deliveryActive: map[string]bool{},
+		tasks:          tasks,
+		running:        make(map[string]bool),
+		deliveryActive: make(map[string]bool),
 		sem:            make(chan struct{}, maxConc),
 		stopCh:         make(chan struct{}),
+		appVersion:     fallbackAppVer,
 		updateProgress: UpdateProgress{Stage: "idle"},
 	}, nil
 }
 
-func (s *MonitorService) Shutdown() {
-	s.stopOnce.Do(func() {
-		close(s.stopCh)
-	})
-	if s.store != nil {
-		_ = s.store.Close()
-	}
+func (s *TaskService) startScheduler() {
+	go func() {
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case now := <-ticker.C:
+				s.tickTasks(now)
+				s.tickDeliveries(now)
+			case <-s.stopCh:
+				return
+			}
+		}
+	}()
 }
 
-func (s *MonitorService) emitStateChange() {
+func (s *TaskService) Shutdown() {
+	s.stopOnce.Do(func() {
+		close(s.stopCh)
+		if s.store != nil {
+			_ = s.store.Close()
+		}
+	})
+}
+
+func (s *TaskService) emitStateChange() {
 	s.mu.Lock()
 	cb := s.onStateChange
 	s.mu.Unlock()
@@ -128,351 +145,361 @@ func (s *MonitorService) emitStateChange() {
 	}
 }
 
-func (s *MonitorService) startScheduler() {
-	go func() {
-		ticker := time.NewTicker(time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-s.stopCh:
-				return
-			case now := <-ticker.C:
-				s.tickScheduler(now)
-			}
-		}
-	}()
-	go func() {
-		// Process any persisted pending deliveries on startup and periodically.
-		s.processDueDeliveries(time.Now())
-		ticker := time.NewTicker(2 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-s.stopCh:
-				return
-			case now := <-ticker.C:
-				s.processDueDeliveries(now)
-			}
-		}
-	}()
-}
-
-func (s *MonitorService) tickScheduler(now time.Time) {
-	var due []Event
-	s.mu.Lock()
-	for _, event := range s.events {
-		if event.Status == StatusActive && !event.NextRunAt.IsZero() && !event.NextRunAt.After(now) && !s.running[event.ID] {
-			s.running[event.ID] = true
-			due = append(due, event)
-		}
-	}
-	s.mu.Unlock()
-	if len(due) > 0 {
-		s.emitStateChange()
-	}
-	for _, event := range due {
-		go s.execute(event, false)
-	}
-}
-
-// ---- Events API ----
-
-func (s *MonitorService) ListEvents() []Event {
+func (s *TaskService) ListTasks() []Task {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	result := make([]Event, 0, len(s.events))
-	for _, event := range s.events {
-		event.IsRunning = s.running[event.ID]
-		result = append(result, event)
+	out := make([]Task, 0, len(s.tasks))
+	for _, t := range s.tasks {
+		t.IsRunning = s.running[t.ID]
+		out = append(out, t)
 	}
-	sort.Slice(result, func(i, j int) bool {
-		return result[i].CreatedAt.After(result[j].CreatedAt)
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].CreatedAt.After(out[j].CreatedAt)
 	})
-	return result
+	return out
 }
 
-func (s *MonitorService) ListRuns(eventID string) []RunRecord {
-	runs, err := s.store.ListRuns(context.Background(), eventID, 60)
-	if err != nil {
-		return []RunRecord{}
-	}
-	return runs
-}
-
-func (s *MonitorService) ListDeliveries(eventID string) []DeliveryRecord {
-	deliveries, err := s.store.ListDeliveries(context.Background(), eventID, 60)
-	if err != nil {
-		return []DeliveryRecord{}
-	}
-	return deliveries
-}
-
-func (s *MonitorService) GetSummary() TraySummary {
+func (s *TaskService) GetSummary() TraySummary {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var sum TraySummary
-	for _, e := range s.events {
-		if e.Status == StatusArchived {
+	for _, t := range s.tasks {
+		if t.Status == StatusArchived {
 			continue
 		}
-		if s.running[e.ID] {
+		sum.TotalCount++
+		if s.running[t.ID] {
 			sum.RunningCount++
 		}
-		switch e.Status {
+		if t.Schedule.Kind == "manual" && t.Status != StatusErrorPaused {
+			sum.ManualCount++
+		}
+		switch t.Status {
 		case StatusActive:
 			sum.ActiveCount++
+			if t.LastStatus == "matched" {
+				sum.MatchedCount++
+			}
 		case StatusMatchedStopped:
 			sum.MatchedCount++
 		case StatusErrorPaused:
 			sum.ErrorCount++
-		case StatusPaused, StatusDraft:
-			sum.PausedCount++
+		case StatusPaused:
+			if t.Schedule.Kind != "manual" {
+				sum.PausedCount++
+			}
 		}
-		if e.Status == StatusActive && e.LastStatus == "matched" {
-			sum.MatchedCount++
+		if t.Status != StatusErrorPaused && t.LastStatus == "error" {
+			sum.ErrorCount++
 		}
 	}
 	return sum
 }
 
-func (s *MonitorService) ImportScript(fileName, contentBase64 string) (Event, error) {
-	content, err := base64.StdEncoding.DecodeString(contentBase64)
+func (s *TaskService) GetTask(id string) (Task, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t, ok := s.tasks[id]
+	if !ok {
+		return Task{}, errors.New("任务不存在")
+	}
+	t.IsRunning = s.running[t.ID]
+	return t, nil
+}
+
+// ImportTaskFile imports a .zip task package or a single script/binary encoded as base64.
+func (s *TaskService) ImportTaskFile(fileName, contentBase64 string) (Task, error) {
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(contentBase64))
 	if err != nil {
-		return Event{}, errors.New("脚本内容不是有效的 base64")
+		return Task{}, errors.New("文件内容解码失败")
+	}
+	if len(raw) == 0 {
+		return Task{}, errors.New("文件内容不能为空")
 	}
 	s.mu.Lock()
 	defaultTimeout := s.settings.DefaultTimeoutSec
 	s.mu.Unlock()
 
-	event, err := importSingleScriptFile(s.dataDir, fileName, content, defaultTimeout)
-	if err != nil {
-		return Event{}, err
+	var task Task
+	if strings.HasSuffix(strings.ToLower(fileName), ".zip") || bytes.HasPrefix(raw, []byte{'P', 'K', 3, 4}) {
+		task, err = importTaskZip(s.dataDir, raw, defaultTimeout)
+	} else {
+		task, err = importSingleTaskFile(s.dataDir, fileName, raw, defaultTimeout)
 	}
-	return s.persistNewEvent(event)
+	if err != nil {
+		return Task{}, err
+	}
+	return s.persistNewTask(task)
 }
 
-func (s *MonitorService) ImportPackage(fileName, contentBase64 string) (Event, error) {
-	content, err := base64.StdEncoding.DecodeString(contentBase64)
-	if err != nil {
-		return Event{}, errors.New("事件包内容不是有效的 base64")
-	}
-	if !strings.EqualFold(filepath.Ext(fileName), ".zip") {
-		return s.ImportScript(fileName, contentBase64)
-	}
+func (s *TaskService) ImportTaskDirectory(dirPath string) (Task, error) {
 	s.mu.Lock()
 	defaultTimeout := s.settings.DefaultTimeoutSec
 	s.mu.Unlock()
-
-	event, err := importZipPackage(s.dataDir, content, defaultTimeout)
+	task, err := importTaskDirectory(s.dataDir, dirPath, defaultTimeout)
 	if err != nil {
-		return Event{}, err
+		return Task{}, err
 	}
-	return s.persistNewEvent(event)
+	return s.persistNewTask(task)
 }
 
-func (s *MonitorService) ImportDirectory(dirPath string) (Event, error) {
-	s.mu.Lock()
-	defaultTimeout := s.settings.DefaultTimeoutSec
-	s.mu.Unlock()
-
-	event, err := importLocalDirectory(s.dataDir, dirPath, defaultTimeout)
-	if err != nil {
-		return Event{}, err
-	}
-	return s.persistNewEvent(event)
-}
-
-func (s *MonitorService) PickAndImportDirectory() (Event, error) {
+func (s *TaskService) PickAndImportDirectory() (Task, error) {
 	s.mu.Lock()
 	picker := s.pickDirectory
 	s.mu.Unlock()
 	if picker == nil {
-		return Event{}, errors.New("当前环境不支持原生目录选择")
+		return Task{}, errors.New("当前环境不支持目录选择窗口")
 	}
 	dir, err := picker()
 	if err != nil {
-		return Event{}, err
+		return Task{}, err
 	}
 	if strings.TrimSpace(dir) == "" {
-		return Event{}, errors.New("已取消导入")
+		return Task{}, nil
 	}
-	return s.ImportDirectory(dir)
+	return s.ImportTaskDirectory(dir)
 }
 
-func (s *MonitorService) persistNewEvent(event Event) (Event, error) {
-	if err := s.store.SaveEvent(context.Background(), event); err != nil {
-		_ = os.RemoveAll(event.PackageDir)
-		return Event{}, err
+// PickLocalFile opens a native file chooser and returns the selected absolute file path.
+func (s *TaskService) PickLocalFile() (string, error) {
+	s.mu.Lock()
+	picker := s.pickFile
+	s.mu.Unlock()
+	if picker == nil {
+		return "", errors.New("当前环境不支持文件选择窗口")
+	}
+	return picker()
+}
+
+// CreateTask creates an inline Shell/Python script task or links an existing local binary/script.
+func (s *TaskService) CreateTask(input CreateTaskInput) (Task, error) {
+	s.mu.Lock()
+	defaultTimeout := s.settings.DefaultTimeoutSec
+	s.mu.Unlock()
+
+	var (
+		task Task
+		err  error
+	)
+	if strings.TrimSpace(input.BinaryPath) != "" || normalizeRuntime(input.Runtime) == RuntimeBinary {
+		task, err = createLinkedTask(s.dataDir, input, defaultTimeout)
+	} else {
+		task, err = createInlineTask(s.dataDir, input, defaultTimeout)
+	}
+	if err != nil {
+		return Task{}, err
+	}
+	return s.persistNewTask(task)
+}
+
+func (s *TaskService) persistNewTask(task Task) (Task, error) {
+	if err := s.store.SaveTask(context.Background(), task); err != nil {
+		if task.PackageDir != "" {
+			_ = os.RemoveAll(task.PackageDir)
+		}
+		return Task{}, err
 	}
 	s.mu.Lock()
-	s.events[event.ID] = event
+	s.tasks[task.ID] = task
 	s.mu.Unlock()
 	s.emitStateChange()
-	return event, nil
+	return task, nil
 }
 
-func (s *MonitorService) ExportEventPackage(id string) (ExportResult, error) {
+func (s *TaskService) GetTaskScript(id string) (string, error) {
 	s.mu.Lock()
-	event, ok := s.events[id]
+	task, ok := s.tasks[id]
 	s.mu.Unlock()
 	if !ok {
-		return ExportResult{}, errors.New("事件不存在")
+		return "", errors.New("任务不存在")
 	}
-	return exportEventZip(event)
+	return readTaskScript(task)
 }
 
-func (s *MonitorService) OpenEventFolder(id string) error {
+func (s *TaskService) SaveTaskScript(id, content string) error {
 	s.mu.Lock()
-	event, ok := s.events[id]
-	opener := s.openPath
+	task, ok := s.tasks[id]
 	s.mu.Unlock()
 	if !ok {
-		return errors.New("事件不存在")
+		return errors.New("任务不存在")
 	}
-	dir := event.PackageDir
-	if dir == "" && event.ScriptPath != "" {
-		dir = filepath.Dir(event.ScriptPath)
-	}
-	if dir == "" {
-		return errors.New("事件目录不存在")
-	}
-	if opener == nil {
-		return errors.New("当前环境不支持打开目录")
-	}
-	return opener(dir)
+	return saveTaskScript(task, content)
 }
 
-func (s *MonitorService) UpdateEventSettings(id string, settings ScheduleSettings) (Event, error) {
+func (s *TaskService) PreviewCron(expr string, count int) ([]string, error) {
+	return previewCronTimes(expr, time.Now(), count)
+}
+
+func (s *TaskService) DetectRuntimes() RuntimeInfo {
 	s.mu.Lock()
-	event, ok := s.events[id]
-	if !ok {
-		s.mu.Unlock()
-		return Event{}, errors.New("事件不存在")
+	cfg := s.settings
+	s.mu.Unlock()
+	return detectRuntimes(cfg)
+}
+
+func (s *TaskService) GetSystemProxy() SystemProxyInfo {
+	return detectSystemProxy()
+}
+
+func (s *TaskService) UpdateTaskSettings(id string, settings TaskSettings) (Task, error) {
+	switch settings.Kind {
+	case "once":
+		if strings.TrimSpace(settings.StartAt) != "" {
+			if _, err := time.Parse(time.RFC3339, strings.TrimSpace(settings.StartAt)); err != nil {
+				return Task{}, errors.New("单次执行时间格式无效")
+			}
+		}
+	case "interval":
+		if settings.EverySeconds < 1 {
+			return Task{}, errors.New("循环间隔至少为 1 秒")
+		}
+	case "cron":
+		if _, err := parseCron(settings.CronExpr); err != nil {
+			return Task{}, err
+		}
+	case "manual":
+	default:
+		return Task{}, errors.New("无效的调度类型")
 	}
-	if settings.Kind != "once" && settings.Kind != "interval" {
-		s.mu.Unlock()
-		return Event{}, errors.New("调度类型无效")
-	}
-	if settings.Kind == "interval" && settings.EverySeconds < 1 {
-		s.mu.Unlock()
-		return Event{}, errors.New("循环间隔必须至少为 1 秒")
-	}
-	if settings.Kind == "once" && strings.TrimSpace(settings.StartAt) != "" {
-		if _, err := time.Parse(time.RFC3339, strings.TrimSpace(settings.StartAt)); err != nil {
-			s.mu.Unlock()
-			return Event{}, errors.New("一次性执行时间格式无效，请使用有效时间")
+
+	if interp := strings.TrimSpace(settings.Interpreter); interp != "" {
+		if _, err := splitCommandTokens(interp); err != nil {
+			return Task{}, fmt.Errorf("解释器格式无效: %w", err)
 		}
 	}
 	if settings.OnMatch != "stop" && settings.OnMatch != "continue" {
-		s.mu.Unlock()
-		return Event{}, errors.New("匹配后的行为无效")
+		settings.OnMatch = "stop"
 	}
 	if settings.OnError != "retry" && settings.OnError != "continue" && settings.OnError != "pause" {
-		s.mu.Unlock()
-		return Event{}, errors.New("错误处理方式无效")
+		settings.OnError = "continue"
 	}
 	policy := settings.NotifyPolicy
-	if policy == "" {
+	if policy != "first_match" && policy != "on_change" && policy != "every_match" {
 		policy = "first_match"
 	}
-	if policy != "first_match" && policy != "on_change" && policy != "every_match" {
-		s.mu.Unlock()
-		return Event{}, errors.New("通知去重策略无效")
-	}
 	if settings.NotifyCooldownSeconds < 0 {
-		s.mu.Unlock()
-		return Event{}, errors.New("通知冷却时间不能为负数")
+		settings.NotifyCooldownSeconds = 0
 	}
 	cfgJSON := strings.TrimSpace(settings.ConfigJSON)
 	if cfgJSON == "" {
 		cfgJSON = "{}"
 	}
 	if !json.Valid([]byte(cfgJSON)) {
-		s.mu.Unlock()
-		return Event{}, errors.New("事件 config 必须是有效的 JSON")
+		return Task{}, errors.New("任务 JSON 配置格式无效")
 	}
 
-	if strings.TrimSpace(settings.Name) != "" {
-		event.Name = strings.TrimSpace(settings.Name)
+	s.mu.Lock()
+	task, ok := s.tasks[id]
+	if !ok {
+		s.mu.Unlock()
+		return Task{}, errors.New("任务不存在")
 	}
-	event.Description = strings.TrimSpace(settings.Description)
-	event.Schedule = Schedule{
+	if name := strings.TrimSpace(settings.Name); name != "" {
+		task.Name = name
+	}
+	task.Description = strings.TrimSpace(settings.Description)
+	if strings.TrimSpace(settings.Runtime) != "" {
+		task.Runtime = normalizeRuntime(settings.Runtime)
+	}
+	task.Interpreter = strings.TrimSpace(settings.Interpreter)
+	task.Args = cleanArgs(settings.Args)
+	task.Env = cleanEnvVars(settings.Env)
+	task.WorkingDir = strings.TrimSpace(settings.WorkingDir)
+	task.OutputMode = normalizeOutputMode(settings.OutputMode)
+	task.Schedule = Schedule{
 		Kind:         settings.Kind,
 		EverySeconds: settings.EverySeconds,
+		CronExpr:     strings.TrimSpace(settings.CronExpr),
 		StartAt:      strings.TrimSpace(settings.StartAt),
 	}
-	event.OnMatch = settings.OnMatch
-	event.OnError = settings.OnError
+	task.OnMatch = settings.OnMatch
+	task.OnError = settings.OnError
 	if settings.ErrorThreshold > 0 {
-		event.ErrorThreshold = settings.ErrorThreshold
+		task.ErrorThreshold = settings.ErrorThreshold
 	}
 	if settings.TimeoutSecond > 0 {
-		event.TimeoutSecond = settings.TimeoutSecond
+		task.TimeoutSecond = settings.TimeoutSecond
 	}
-	event.NotifyChannels = normalizeChannels(settings.NotifyChannels)
-	event.NotifyPolicy = policy
-	event.NotifyCooldownSeconds = settings.NotifyCooldownSeconds
-	event.ConfigJSON = compactJSON(json.RawMessage(cfgJSON))
-	if event.Status == StatusActive {
-		event.NextRunAt = nextRun(event, time.Now())
+	task.NotifyChannels = normalizeChannels(settings.NotifyChannels)
+	task.NotifyEvents = normalizeNotifyEvents(settings.NotifyEvents, nil)
+	task.NotifyPolicy = policy
+	task.NotifyCooldownSeconds = settings.NotifyCooldownSeconds
+	task.ConfigJSON = compactJSON(json.RawMessage(cfgJSON))
+
+	if task.Schedule.Kind == "manual" {
+		if task.Status == StatusActive {
+			task.Status = StatusPaused
+		}
+		task.NextRunAt = time.Time{}
+	} else if task.Status == StatusActive {
+		task.NextRunAt = nextRun(task, time.Now())
 	}
-	s.events[id] = event
+	s.tasks[id] = task
 	s.mu.Unlock()
 
-	if err := s.store.SaveEvent(context.Background(), event); err != nil {
-		return Event{}, err
+	if err := s.store.SaveTask(context.Background(), task); err != nil {
+		return Task{}, err
 	}
 	s.emitStateChange()
-	return event, nil
+	return task, nil
 }
 
-func (s *MonitorService) SetEventActive(id string, active bool) (Event, error) {
+func (s *TaskService) SetTaskActive(id string, active bool) (Task, error) {
 	s.mu.Lock()
-	event, ok := s.events[id]
+	task, ok := s.tasks[id]
 	if !ok {
 		s.mu.Unlock()
-		return Event{}, errors.New("事件不存在")
+		return Task{}, errors.New("任务不存在")
 	}
-	if event.Status == StatusArchived {
+	if task.Status == StatusArchived {
 		s.mu.Unlock()
-		return Event{}, errors.New("归档事件不能直接启动")
+		return Task{}, errors.New("归档任务不能直接启动")
+	}
+	if active && task.Schedule.Kind == "manual" {
+		s.mu.Unlock()
+		return Task{}, errors.New("手动模式任务请点击“立即运行”，或先修改定时计划")
 	}
 	if active {
-		event.Status = StatusActive
-		event.ConsecutiveErrors = 0
-		event.NextRunAt = nextRun(event, time.Now())
-		// Re-activating a stopped/completed event allows first_match to fire again.
-		if event.LastStatus == "matched" && event.NotifyPolicy == "first_match" {
-			event.LastNotifiedAt = time.Time{}
+		if task.Schedule.Kind == "cron" {
+			if _, err := parseCron(task.Schedule.CronExpr); err != nil {
+				s.mu.Unlock()
+				return Task{}, err
+			}
+		}
+		task.Status = StatusActive
+		task.ConsecutiveErrors = 0
+		task.NextRunAt = nextRun(task, time.Now())
+		if task.LastStatus == "matched" && task.NotifyPolicy == "first_match" {
+			task.LastNotifiedAt = time.Time{}
 		}
 	} else {
-		event.Status = StatusPaused
-		event.NextRunAt = time.Time{}
+		task.Status = StatusPaused
+		task.NextRunAt = time.Time{}
 	}
-	s.events[id] = event
+	s.tasks[id] = task
 	s.mu.Unlock()
 
-	if err := s.store.SaveEvent(context.Background(), event); err != nil {
-		return Event{}, err
+	if err := s.store.SaveTask(context.Background(), task); err != nil {
+		return Task{}, err
 	}
 	s.emitStateChange()
-	return event, nil
+	return task, nil
 }
 
-func (s *MonitorService) PauseAllEvents() error {
+func (s *TaskService) PauseAllTasks() error {
 	s.mu.Lock()
-	var changed []Event
-	for id, e := range s.events {
-		if e.Status == StatusActive {
-			e.Status = StatusPaused
-			e.NextRunAt = time.Time{}
-			s.events[id] = e
-			changed = append(changed, e)
+	var changed []Task
+	for id, t := range s.tasks {
+		if t.Status == StatusActive {
+			t.Status = StatusPaused
+			t.NextRunAt = time.Time{}
+			s.tasks[id] = t
+			changed = append(changed, t)
 		}
 	}
 	s.mu.Unlock()
-	for _, e := range changed {
-		if err := s.store.SaveEvent(context.Background(), e); err != nil {
+	for _, t := range changed {
+		if err := s.store.SaveTask(context.Background(), t); err != nil {
 			return err
 		}
 	}
@@ -480,22 +507,25 @@ func (s *MonitorService) PauseAllEvents() error {
 	return nil
 }
 
-func (s *MonitorService) ResumeAllEvents() error {
+func (s *TaskService) ResumeAllTasks() error {
 	now := time.Now()
 	s.mu.Lock()
-	var changed []Event
-	for id, e := range s.events {
-		if e.Status == StatusPaused || e.Status == StatusDraft || e.Status == StatusErrorPaused {
-			e.Status = StatusActive
-			e.ConsecutiveErrors = 0
-			e.NextRunAt = nextRun(e, now)
-			s.events[id] = e
-			changed = append(changed, e)
+	var changed []Task
+	for id, t := range s.tasks {
+		if t.Schedule.Kind == "manual" {
+			continue
+		}
+		if t.Status == StatusPaused || t.Status == StatusErrorPaused {
+			t.Status = StatusActive
+			t.ConsecutiveErrors = 0
+			t.NextRunAt = nextRun(t, now)
+			s.tasks[id] = t
+			changed = append(changed, t)
 		}
 	}
 	s.mu.Unlock()
-	for _, e := range changed {
-		if err := s.store.SaveEvent(context.Background(), e); err != nil {
+	for _, t := range changed {
+		if err := s.store.SaveTask(context.Background(), t); err != nil {
 			return err
 		}
 	}
@@ -503,129 +533,154 @@ func (s *MonitorService) ResumeAllEvents() error {
 	return nil
 }
 
-func (s *MonitorService) ArchiveEvent(id string) error {
+func (s *TaskService) ArchiveTask(id string) (Task, error) {
 	s.mu.Lock()
-	event, ok := s.events[id]
+	task, ok := s.tasks[id]
 	if !ok {
 		s.mu.Unlock()
-		return errors.New("事件不存在")
+		return Task{}, errors.New("任务不存在")
 	}
-	event.Status = StatusArchived
-	event.NextRunAt = time.Time{}
-	event.ArchivedAt = time.Now()
-	s.events[id] = event
+	task.Status = StatusArchived
+	task.ArchivedAt = time.Now()
+	task.NextRunAt = time.Time{}
+	s.tasks[id] = task
 	s.mu.Unlock()
 
-	if err := s.store.SaveEvent(context.Background(), event); err != nil {
+	if err := s.store.SaveTask(context.Background(), task); err != nil {
+		return Task{}, err
+	}
+	s.emitStateChange()
+	return task, nil
+}
+
+func (s *TaskService) RestoreTask(id string) (Task, error) {
+	s.mu.Lock()
+	task, ok := s.tasks[id]
+	if !ok {
+		s.mu.Unlock()
+		return Task{}, errors.New("任务不存在")
+	}
+	task.Status = StatusPaused
+	task.ArchivedAt = time.Time{}
+	task.NextRunAt = time.Time{}
+	s.tasks[id] = task
+	s.mu.Unlock()
+
+	if err := s.store.SaveTask(context.Background(), task); err != nil {
+		return Task{}, err
+	}
+	s.emitStateChange()
+	return task, nil
+}
+
+func (s *TaskService) ResetTaskState(id string) (Task, error) {
+	s.mu.Lock()
+	task, ok := s.tasks[id]
+	if !ok {
+		s.mu.Unlock()
+		return Task{}, errors.New("任务不存在")
+	}
+	if s.running[id] {
+		s.mu.Unlock()
+		return Task{}, errors.New("任务正在运行中，请稍后再重置状态")
+	}
+	task.ConsecutiveErrors = 0
+	task.LastStatus = ""
+	task.LastSummary = ""
+	task.LastFingerprint = ""
+	task.LastOutputHash = ""
+	task.LastNotifiedFingerprint = ""
+	task.LastNotifiedAt = time.Time{}
+	task.LastStateJSON = "{}"
+	task.LastDataJSON = "{}"
+	task.LastError = ""
+	s.tasks[id] = task
+	s.mu.Unlock()
+
+	if err := s.store.SaveTaskState(context.Background(), task); err != nil {
+		return Task{}, err
+	}
+	s.emitStateChange()
+	return task, nil
+}
+
+func (s *TaskService) DeleteTask(id string) error {
+	s.mu.Lock()
+	task, ok := s.tasks[id]
+	if !ok {
+		s.mu.Unlock()
+		return errors.New("任务不存在")
+	}
+	if task.Status != StatusArchived {
+		s.mu.Unlock()
+		return errors.New("请先归档任务，再执行永久删除")
+	}
+	if s.running[id] {
+		s.mu.Unlock()
+		return errors.New("任务仍在运行，请稍后再删除")
+	}
+	delete(s.tasks, id)
+	s.mu.Unlock()
+
+	if err := s.store.DeleteTask(context.Background(), id); err != nil {
 		return err
+	}
+	if task.PackageDir != "" {
+		if absPkg, err := filepath.Abs(task.PackageDir); err == nil {
+			if absTasksDir, err2 := filepath.Abs(filepath.Join(s.dataDir, "tasks")); err2 == nil {
+				if strings.HasPrefix(absPkg, absTasksDir+string(os.PathSeparator)) {
+					_ = os.RemoveAll(absPkg)
+				}
+			}
+		}
+	}
+	if s.logsDir != "" {
+		_ = os.RemoveAll(filepath.Join(s.logsDir, id))
 	}
 	s.emitStateChange()
 	return nil
 }
 
-func (s *MonitorService) RestoreEvent(id string) (Event, error) {
+func (s *TaskService) RunTaskNow(id string) error {
 	s.mu.Lock()
-	event, ok := s.events[id]
+	task, ok := s.tasks[id]
 	if !ok {
 		s.mu.Unlock()
-		return Event{}, errors.New("事件不存在")
+		return errors.New("任务不存在")
 	}
-	event.Status = StatusPaused
-	event.ArchivedAt = time.Time{}
-	s.events[id] = event
-	s.mu.Unlock()
-
-	if err := s.store.SaveEvent(context.Background(), event); err != nil {
-		return Event{}, err
-	}
-	s.emitStateChange()
-	return event, nil
-}
-
-func (s *MonitorService) DeleteEvent(id string) error {
-	s.mu.Lock()
-	event, ok := s.events[id]
-	if !ok {
+	if task.Status == StatusArchived {
 		s.mu.Unlock()
-		return errors.New("事件不存在")
-	}
-	if event.Status != StatusArchived {
-		s.mu.Unlock()
-		return errors.New("仅已归档的事件支持彻底删除，请先归档")
+		return errors.New("已归档任务无法运行")
 	}
 	if s.running[id] {
 		s.mu.Unlock()
-		return errors.New("事件正在运行，暂时无法删除")
-	}
-	delete(s.events, id)
-	s.mu.Unlock()
-
-	if err := s.store.DeleteEvent(context.Background(), id); err != nil {
-		return err
-	}
-
-	// Clean up managed event package directory and logs directory safely.
-	if pkgDir, err := safeJoin(filepath.Join(s.dataDir, "events"), id); err == nil {
-		_ = os.RemoveAll(pkgDir)
-	}
-	if logDir, err := safeJoin(s.logsDir, id); err == nil {
-		_ = os.RemoveAll(logDir)
-	}
-
-	s.emitStateChange()
-	return nil
-}
-
-func (s *MonitorService) RunEvent(id string) error {
-	s.mu.Lock()
-	event, ok := s.events[id]
-	if !ok {
-		s.mu.Unlock()
-		return errors.New("事件不存在")
-	}
-	if event.Status == StatusArchived {
-		s.mu.Unlock()
-		return errors.New("归档事件不能运行")
-	}
-	if s.running[id] {
-		s.mu.Unlock()
-		return errors.New("事件正在运行")
+		return errors.New("该任务正在运行中")
 	}
 	s.running[id] = true
 	s.mu.Unlock()
 	s.emitStateChange()
-	go s.execute(event, true)
+
+	go s.execute(task, true)
 	return nil
 }
 
-// TestEventScript executes the script once as a dry run without changing schedule, state, or notifications.
-func (s *MonitorService) TestEventScript(id string) (TestScriptResult, error) {
-	return s.TestEventScriptWithConfig(id, "")
-}
-
-// TestEventScriptWithConfig executes a dry run using an optional unsaved config JSON override.
-func (s *MonitorService) TestEventScriptWithConfig(id, configJSON string) (TestScriptResult, error) {
+func (s *TaskService) TestTask(id, configJSON string) (TestTaskResult, error) {
 	s.mu.Lock()
-	event, ok := s.events[id]
+	task, ok := s.tasks[id]
 	settings := s.settings
 	s.mu.Unlock()
 	if !ok {
-		return TestScriptResult{}, errors.New("事件不存在")
+		return TestTaskResult{}, errors.New("任务不存在")
 	}
-	if trimmed := strings.TrimSpace(configJSON); trimmed != "" {
-		if !json.Valid([]byte(trimmed)) {
-			return TestScriptResult{}, errors.New("事件 config 必须是有效的 JSON")
+	if strings.TrimSpace(configJSON) != "" {
+		if !json.Valid([]byte(configJSON)) {
+			return TestTaskResult{}, errors.New("配置 JSON 格式无效")
 		}
-		event.ConfigJSON = compactJSON(json.RawMessage(trimmed))
+		task.ConfigJSON = compactJSON(json.RawMessage(configJSON))
 	}
-	execOut := runEventScript(event, "test-"+randomID(), time.Now(), settings, "")
-	res := TestScriptResult{
-		Status:        execOut.Result.Status,
+	execOut := runTaskScript(task, "dryrun-"+randomID(), time.Now(), settings, "")
+	res := TestTaskResult{
 		ExitCode:      execOut.ExitCode,
-		Summary:       execOut.Result.Summary,
-		Fingerprint:   execOut.Result.Fingerprint,
-		StateJSON:     compactJSON(execOut.Result.State),
-		DataJSON:      compactJSON(execOut.Result.Data),
 		StdoutExcerpt: execOut.StdoutExcerpt,
 		StderrExcerpt: execOut.StderrExcerpt,
 		DurationMs:    execOut.DurationMs,
@@ -633,76 +688,451 @@ func (s *MonitorService) TestEventScriptWithConfig(id, configJSON string) (TestS
 	if execOut.Err != nil {
 		res.Status = "error"
 		res.Error = execOut.Err.Error()
+		return res, nil
 	}
+	res.Status = execOut.Outcome.Status
+	res.Summary = execOut.Outcome.Summary
+	res.Fingerprint = execOut.Outcome.Fingerprint
 	return res, nil
 }
 
-// ResetEventState clears persisted script state, cached data, fingerprint, and consecutive errors.
-func (s *MonitorService) ResetEventState(id string) (Event, error) {
-	s.mu.Lock()
-	event, ok := s.events[id]
-	if !ok {
-		s.mu.Unlock()
-		return Event{}, errors.New("事件不存在")
-	}
-	if s.running[id] {
-		s.mu.Unlock()
-		return Event{}, errors.New("事件正在运行，请稍后再重置状态")
-	}
-	event.ConsecutiveErrors = 0
-	event.LastError = ""
-	event.LastStateJSON = "{}"
-	event.LastDataJSON = "{}"
-	event.LastFingerprint = ""
-	event.LastNotifiedFingerprint = ""
-	event.LastNotifiedAt = time.Time{}
-	s.events[id] = event
-	s.mu.Unlock()
-
-	if err := s.store.SaveEvent(context.Background(), event); err != nil {
-		return Event{}, err
-	}
-	s.emitStateChange()
-	return event, nil
+func (s *TaskService) ListRuns(taskID string, limit int) ([]RunRecord, error) {
+	return s.store.ListRuns(context.Background(), taskID, limit)
 }
 
-// ReadRunLog reads the saved, redacted full log file for a specific run record.
-func (s *MonitorService) ReadRunLog(runID string) (string, error) {
-	run, ok, err := s.store.GetRun(context.Background(), strings.TrimSpace(runID))
+func (s *TaskService) GetRunLog(runID string) (string, error) {
+	run, ok, err := s.store.GetRun(context.Background(), runID)
 	if err != nil {
 		return "", err
 	}
 	if !ok {
-		return "", errors.New("找不到该运行记录")
+		return "", errors.New("运行记录不存在")
 	}
 	if strings.TrimSpace(run.LogPath) == "" {
-		return "", errors.New("本次运行没有保存完整日志文件")
+		return "", errors.New("该次运行没有保存完整日志文件")
 	}
-	absLogs, err := filepath.Abs(s.logsDir)
+	absLog, err := filepath.Abs(run.LogPath)
 	if err != nil {
-		return "", err
-	}
-	absPath, err := filepath.Abs(run.LogPath)
-	if err != nil {
-		return "", err
-	}
-	rel, err := filepath.Rel(absLogs, absPath)
-	if err != nil || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
 		return "", errors.New("日志路径无效")
 	}
-	data, err := os.ReadFile(absPath)
-	if err != nil {
-		return "", fmt.Errorf("读取日志文件失败: %w", err)
+	absLogsDir, err := filepath.Abs(s.logsDir)
+	if err != nil || !strings.HasPrefix(absLog, absLogsDir+string(os.PathSeparator)) {
+		return "", errors.New("日志路径超出应用日志目录")
 	}
-	const maxLogViewBytes = 128 * 1024
-	if len(data) > maxLogViewBytes {
-		return string(data[:maxLogViewBytes]) + "\n…（日志过长，已截断显示前 128 KB）", nil
+	data, err := os.ReadFile(absLog)
+	if err != nil {
+		return "", fmt.Errorf("无法读取日志文件: %w", err)
 	}
 	return string(data), nil
 }
 
-func (s *MonitorService) execute(event Event, manual bool) {
-	// Acquire global concurrency slot.
+func (s *TaskService) ListDeliveries(taskID string, limit int) ([]DeliveryRecord, error) {
+	return s.store.ListDeliveries(context.Background(), taskID, limit)
+}
+
+func (s *TaskService) RetryDelivery(id string) error {
+	d, ok, err := s.store.GetDelivery(context.Background(), id)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return errors.New("投递记录不存在")
+	}
+	d.Status = "pending"
+	d.NextAttemptAt = time.Now()
+	d.UpdatedAt = time.Now()
+	if d.Attempts >= d.MaxAttempts {
+		d.MaxAttempts = d.Attempts + 1
+	}
+	if err := s.store.SaveDelivery(context.Background(), d); err != nil {
+		return err
+	}
+	go s.deliverRecord(d)
+	return nil
+}
+
+func (s *TaskService) ExportTask(id string) (ExportResult, error) {
+	s.mu.Lock()
+	task, ok := s.tasks[id]
+	s.mu.Unlock()
+	if !ok {
+		return ExportResult{}, errors.New("任务不存在")
+	}
+	return exportTaskZip(task)
+}
+
+func (s *TaskService) OpenTaskFolder(id string) error {
+	s.mu.Lock()
+	task, ok := s.tasks[id]
+	opener := s.openPath
+	s.mu.Unlock()
+	if !ok {
+		return errors.New("任务不存在")
+	}
+	if opener == nil {
+		return errors.New("当前环境不支持打开本地目录")
+	}
+	target := task.PackageDir
+	if task.ExternalPath && task.ScriptPath != "" {
+		target = filepath.Dir(task.ScriptPath)
+	} else if target == "" && task.ScriptPath != "" {
+		target = filepath.Dir(task.ScriptPath)
+	}
+	return opener(target)
+}
+
+func (s *TaskService) GetSettings() AppSettings {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.settings
+}
+
+func (s *TaskService) UpdateSettings(cfg AppSettings) (AppSettings, error) {
+	if cfg.Theme != "system" && cfg.Theme != "light" && cfg.Theme != "dark" {
+		cfg.Theme = "system"
+	}
+	if cfg.ProxyMode != "system" && cfg.ProxyMode != "off" && cfg.ProxyMode != "custom" {
+		cfg.ProxyMode = "system"
+	}
+	if cfg.ProxyMode == "custom" {
+		if _, err := resolveCustomProxyURL(cfg); err != nil {
+			return AppSettings{}, err
+		}
+	}
+	defaults := defaultAppSettings()
+	if strings.TrimSpace(cfg.DefaultShell) == "" {
+		cfg.DefaultShell = defaults.DefaultShell
+	}
+	if cfg.DefaultTimeoutSec <= 0 {
+		cfg.DefaultTimeoutSec = defaults.DefaultTimeoutSec
+	}
+	if cfg.DefaultMaxRetries <= 0 {
+		cfg.DefaultMaxRetries = defaults.DefaultMaxRetries
+	}
+	if cfg.MaxConcurrency < 1 {
+		cfg.MaxConcurrency = 1
+	}
+	if cfg.MaxConcurrency > 16 {
+		cfg.MaxConcurrency = 16
+	}
+	if strings.TrimSpace(cfg.BarkServerURL) == "" {
+		cfg.BarkServerURL = defaults.BarkServerURL
+	}
+	if strings.TrimSpace(cfg.TelegramTemplate) == "" {
+		cfg.TelegramTemplate = defaults.TelegramTemplate
+	}
+	if strings.TrimSpace(cfg.BarkLevel) == "" {
+		cfg.BarkLevel = defaults.BarkLevel
+	}
+	if cfg.EmailTLSMode != "tls" && cfg.EmailTLSMode != "starttls" && cfg.EmailTLSMode != "none" {
+		cfg.EmailTLSMode = defaults.EmailTLSMode
+	}
+	if cfg.EmailSMTPPort <= 0 {
+		switch cfg.EmailTLSMode {
+		case "starttls":
+			cfg.EmailSMTPPort = 587
+		case "none":
+			cfg.EmailSMTPPort = 25
+		default:
+			cfg.EmailSMTPPort = 465
+		}
+	}
+
+	s.mu.Lock()
+	prev := s.settings
+	loginSetter := s.setLoginItem
+	s.mu.Unlock()
+
+	if loginSetter != nil && cfg.LaunchAtLogin != prev.LaunchAtLogin {
+		if err := loginSetter(cfg.LaunchAtLogin); err != nil {
+			return AppSettings{}, fmt.Errorf("设置开机自启动失败: %w", err)
+		}
+	}
+
+	if err := s.store.SaveSettings(context.Background(), cfg); err != nil {
+		return AppSettings{}, err
+	}
+
+	s.mu.Lock()
+	s.settings = cfg
+	if cap(s.sem) != cfg.MaxConcurrency {
+		s.sem = make(chan struct{}, cfg.MaxConcurrency)
+	}
+	s.mu.Unlock()
+
+	s.emitStateChange()
+	return cfg, nil
+}
+
+func (s *TaskService) TestNotification(channel string) error {
+	s.mu.Lock()
+	settings := s.settings
+	tgBase := s.telegramAPIBase
+	s.mu.Unlock()
+
+	payload := notificationPayload{
+		Event:      "test",
+		TaskID:     "test",
+		TaskName:   "TaskPod 测试通知",
+		RunID:      "test-" + randomID(),
+		Status:     "success",
+		Summary:    "这是一条来自 TaskPod 的测试通知，用于验证通知渠道与代理配置是否正常。",
+		ExitCode:   0,
+		DurationMs: 12,
+		Time:       time.Now().Format("2006-01-02 15:04:05"),
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	return sendDelivery(ctx, settings, tgBase, channel, payload)
+}
+
+func (s *TaskService) GetAppVersion() string {
+	s.mu.Lock()
+	v := s.appVersion
+	s.mu.Unlock()
+	return currentAppVersion(v)
+}
+
+func (s *TaskService) OpenExternalURL(rawURL string) error {
+	u := strings.TrimSpace(rawURL)
+	if !strings.HasPrefix(u, "https://") && !strings.HasPrefix(u, "http://") {
+		return errors.New("仅允许打开 HTTP/HTTPS 链接")
+	}
+	s.mu.Lock()
+	opener := s.openExternal
+	s.mu.Unlock()
+	if opener == nil {
+		return errors.New("当前环境不支持打开外部浏览器")
+	}
+	return opener(u)
+}
+
+func (s *TaskService) CheckForUpdate() (UpdateInfo, error) {
+	s.mu.Lock()
+	settings := s.settings
+	apiBase := s.githubAPIBase
+	ver := currentAppVersion(s.appVersion)
+	bundleOverride := s.bundlePath
+	s.mu.Unlock()
+
+	client, err := buildHTTPClient(settings, 20*time.Second)
+	if err != nil {
+		return UpdateInfo{}, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	rel, err := fetchLatestGitHubRelease(ctx, client, apiBase, githubRepoSlug)
+	if err != nil {
+		return UpdateInfo{}, err
+	}
+	latest := strings.TrimPrefix(strings.TrimSpace(rel.TagName), "v")
+	if latest == "" {
+		return UpdateInfo{}, errors.New("最新 Release 缺少版本号标签")
+	}
+
+	zipAsset, sumsAsset := selectMacOSZipAsset(rel.Assets, runtime.GOARCH)
+	bundlePath := bundleOverride
+	inBundle := bundlePath != ""
+	if !inBundle {
+		bundlePath, inBundle = currentAppBundlePath()
+	}
+
+	info := UpdateInfo{
+		CurrentVersion: ver,
+		LatestVersion:  latest,
+		HasUpdate:      compareSemver(ver, latest) < 0,
+		CanSelfUpdate:  runtime.GOOS == "darwin" && inBundle && zipAsset != nil && canWriteBundleParent(bundlePath),
+		ReleaseName:    strings.TrimSpace(rel.Name),
+		ReleaseNotes:   strings.TrimSpace(rel.Body),
+		ReleaseURL:     strings.TrimSpace(rel.HTMLURL),
+		PublishedAt:    strings.TrimSpace(rel.PublishedAt),
+	}
+	if zipAsset != nil {
+		info.AssetName = zipAsset.Name
+		info.AssetSize = zipAsset.Size
+		info.DownloadURL = zipAsset.BrowserDownloadURL
+	}
+	if sumsAsset != nil {
+		info.ChecksumsURL = sumsAsset.BrowserDownloadURL
+	}
+
+	s.updateMu.Lock()
+	copied := info
+	s.latestUpdate = &copied
+	s.updateMu.Unlock()
+	return info, nil
+}
+
+func (s *TaskService) GetUpdateProgress() UpdateProgress {
+	s.updateMu.Lock()
+	defer s.updateMu.Unlock()
+	return s.updateProgress
+}
+
+func (s *TaskService) setUpdateProgress(p UpdateProgress) {
+	s.updateMu.Lock()
+	s.updateProgress = p
+	s.updateMu.Unlock()
+}
+
+func (s *TaskService) DownloadAndInstallUpdate() error {
+	s.updateMu.Lock()
+	cached := s.latestUpdate
+	curStage := s.updateProgress.Stage
+	s.updateMu.Unlock()
+
+	if curStage == "downloading" || curStage == "verifying" || curStage == "extracting" || curStage == "installing" {
+		return errors.New("正在下载或安装更新，请稍候")
+	}
+
+	var info UpdateInfo
+	if cached != nil && cached.DownloadURL != "" {
+		info = *cached
+	} else {
+		fetched, err := s.CheckForUpdate()
+		if err != nil {
+			return err
+		}
+		info = fetched
+	}
+	if !info.HasUpdate {
+		return errors.New("当前已是最新版本")
+	}
+	if info.DownloadURL == "" {
+		return errors.New("该版本未提供当前架构的 macOS 更新包，请前往 GitHub 手动下载")
+	}
+
+	s.mu.Lock()
+	settings := s.settings
+	bundlePath := s.bundlePath
+	relaunch := s.relaunchApp
+	s.mu.Unlock()
+	if bundlePath == "" {
+		var ok bool
+		bundlePath, ok = currentAppBundlePath()
+		if !ok {
+			return errors.New("当前为开发运行模式，仅打包后的 .app 支持一键自动更新")
+		}
+	}
+	if !canWriteBundleParent(bundlePath) {
+		return errors.New("当前应用所在目录无写入权限，请前往 GitHub Release 手动下载覆盖")
+	}
+
+	s.setUpdateProgress(UpdateProgress{
+		Stage:      "downloading",
+		Percent:    0,
+		TotalBytes: info.AssetSize,
+		Message:    fmt.Sprintf("正在下载 v%s…", info.LatestVersion),
+	})
+
+	tmpDir, err := os.MkdirTemp("", "taskpod-update-")
+	if err != nil {
+		s.setUpdateProgress(UpdateProgress{Stage: "error", Error: err.Error()})
+		return err
+	}
+	defer os.RemoveAll(tmpDir)
+
+	client, err := buildHTTPClient(settings, 10*time.Minute)
+	if err != nil {
+		s.setUpdateProgress(UpdateProgress{Stage: "error", Error: err.Error()})
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+
+	zipPath := filepath.Join(tmpDir, info.AssetName)
+	actualSHA, err := downloadFileWithSHA256(ctx, client, info.DownloadURL, zipPath, info.AssetSize, func(done, total int64) {
+		pct := 0
+		if total > 0 {
+			pct = int(done * 100 / total)
+			if pct > 100 {
+				pct = 100
+			}
+		}
+		s.setUpdateProgress(UpdateProgress{
+			Stage:           "downloading",
+			Percent:         pct,
+			DownloadedBytes: done,
+			TotalBytes:      total,
+			Message:         fmt.Sprintf("正在下载 v%s (%d%%)…", info.LatestVersion, pct),
+		})
+	})
+	if err != nil {
+		s.setUpdateProgress(UpdateProgress{Stage: "error", Error: err.Error()})
+		return err
+	}
+
+	s.setUpdateProgress(UpdateProgress{
+		Stage:   "verifying",
+		Percent: 100,
+		Message: "正在校验文件完整性…",
+	})
+	if info.ChecksumsURL != "" {
+		expectedSHA, err := fetchExpectedSHA256(ctx, client, info.ChecksumsURL, info.AssetName)
+		if err != nil {
+			s.setUpdateProgress(UpdateProgress{Stage: "error", Error: err.Error()})
+			return err
+		}
+		if expectedSHA != "" && !strings.EqualFold(expectedSHA, actualSHA) {
+			err := errors.New("更新包 SHA256 校验不匹配，已中止安装")
+			s.setUpdateProgress(UpdateProgress{Stage: "error", Error: err.Error()})
+			return err
+		}
+	}
+
+	s.setUpdateProgress(UpdateProgress{
+		Stage:   "installing",
+		Percent: 100,
+		Message: "正在解压并替换应用…",
+	})
+	if err := installAppBundleFromZip(zipPath, bundlePath); err != nil {
+		s.setUpdateProgress(UpdateProgress{Stage: "error", Error: err.Error()})
+		return err
+	}
+
+	s.setUpdateProgress(UpdateProgress{
+		Stage:   "relaunching",
+		Percent: 100,
+		Message: "更新完成，正在重启应用…",
+	})
+	if relaunch != nil {
+		go func() {
+			time.Sleep(500 * time.Millisecond)
+			relaunch()
+		}()
+	}
+	return nil
+}
+
+func (s *TaskService) tickTasks(now time.Time) {
+	s.mu.Lock()
+	var due []Task
+	for id, t := range s.tasks {
+		if t.Status != StatusActive || t.Schedule.Kind == "manual" || s.running[id] {
+			continue
+		}
+		if t.NextRunAt.IsZero() {
+			t.NextRunAt = nextRun(t, now)
+			s.tasks[id] = t
+			continue
+		}
+		if !t.NextRunAt.After(now) {
+			s.running[id] = true
+			due = append(due, t)
+		}
+	}
+	s.mu.Unlock()
+
+	if len(due) > 0 {
+		s.emitStateChange()
+	}
+	for _, t := range due {
+		go s.execute(t, false)
+	}
+}
+
+func (s *TaskService) execute(task Task, manual bool) {
 	s.mu.Lock()
 	sem := s.sem
 	settings := s.settings
@@ -713,7 +1143,7 @@ func (s *MonitorService) execute(event Event, manual bool) {
 		defer func() { <-sem }()
 	case <-s.stopCh:
 		s.mu.Lock()
-		delete(s.running, event.ID)
+		delete(s.running, task.ID)
 		s.mu.Unlock()
 		return
 	}
@@ -725,21 +1155,21 @@ func (s *MonitorService) execute(event Event, manual bool) {
 		maxRetries = 3
 	}
 
-	execOut := runEventScript(event, runID, started, settings, s.logsDir)
+	execOut := runTaskScript(task, runID, started, settings, s.logsDir)
 retryLoop:
-	for attempt := 1; execOut.Err != nil && event.OnError == "retry" && attempt < maxRetries; attempt++ {
+	for attempt := 1; execOut.Err != nil && task.OnError == "retry" && attempt < maxRetries; attempt++ {
 		select {
 		case <-s.stopCh:
 			break retryLoop
 		case <-time.After(time.Duration(attempt) * time.Second):
 		}
-		execOut = runEventScript(event, runID, time.Now(), settings, s.logsDir)
+		execOut = runTaskScript(task, runID, time.Now(), settings, s.logsDir)
 	}
 
 	finished := time.Now()
 	run := RunRecord{
 		ID:            runID,
-		EventID:       event.ID,
+		TaskID:        task.ID,
 		StartedAt:     started,
 		FinishedAt:    finished,
 		ExitCode:      execOut.ExitCode,
@@ -756,8 +1186,8 @@ retryLoop:
 	)
 
 	s.mu.Lock()
-	delete(s.running, event.ID)
-	current, ok := s.events[event.ID]
+	delete(s.running, task.ID)
+	current, ok := s.tasks[task.ID]
 	if !ok {
 		s.mu.Unlock()
 		return
@@ -766,12 +1196,34 @@ retryLoop:
 	current.LastRunAt = finished
 
 	if execOut.Err != nil {
-		errText := redactSecrets(settings, execOut.Err.Error())
+		errText := redactSecrets(settings, current.Env, execOut.Err.Error())
 		current.LastStatus = "error"
 		current.LastError = errText
 		current.ConsecutiveErrors++
 		run.Status = "error"
 		run.Error = errText
+
+		if okNotify, trigger, fp := evaluateNotification(current, parsedOutcome{}, errText, finished); okNotify {
+			current.LastNotifiedAt = finished
+			current.LastNotifiedFingerprint = fp
+			payload := notificationPayload{
+				Event:       trigger,
+				TaskID:      current.ID,
+				TaskName:    current.Name,
+				RunID:       runID,
+				Status:      "error",
+				Summary:     errText,
+				Error:       errText,
+				ExitCode:    run.ExitCode,
+				DurationMs:  run.DurationMs,
+				Fingerprint: fp,
+				Time:        finished.Format("2006-01-02 15:04:05"),
+			}
+			deliveriesToSend = buildDeliveries(current, runID, maxRetries, finished, payload)
+			desktopTitle = fmt.Sprintf("[%s] %s", triggerLabel(trigger), current.Name)
+			desktopBody = errText
+		}
+
 		threshold := current.ErrorThreshold
 		if threshold <= 0 {
 			threshold = 3
@@ -779,8 +1231,10 @@ retryLoop:
 		if current.OnError == "pause" && current.ConsecutiveErrors >= threshold {
 			current.Status = StatusErrorPaused
 			current.NextRunAt = time.Time{}
-			desktopTitle = "监控已暂停（执行错误）"
-			desktopBody = fmt.Sprintf("%s: %s", current.Name, errText)
+			if desktopTitle == "" {
+				desktopTitle = "任务已暂停（执行错误）"
+				desktopBody = fmt.Sprintf("%s: %s", current.Name, errText)
+			}
 		} else if !manual && current.Status == StatusActive {
 			if current.Schedule.Kind == "once" {
 				current.Status = StatusCompleted
@@ -790,242 +1244,134 @@ retryLoop:
 			}
 		}
 	} else {
-		result := execOut.Result
+		outcome := execOut.Outcome
 		current.ConsecutiveErrors = 0
-		current.LastStatus = result.Status
-		current.LastSummary = result.Summary
 		current.LastError = ""
-		current.LastStateJSON = compactJSON(result.State)
-		current.LastDataJSON = compactJSON(result.Data)
-		current.LastFingerprint = strings.TrimSpace(result.Fingerprint)
-		run.Status = result.Status
-		run.Summary = result.Summary
+		current.LastStatus = outcome.Status
+		current.LastSummary = outcome.Summary
+		if outcome.IsProtocol {
+			current.LastStateJSON = compactJSON(outcome.State)
+			current.LastDataJSON = compactJSON(outcome.Data)
+			current.LastFingerprint = strings.TrimSpace(outcome.Fingerprint)
+		}
+		run.Status = outcome.Status
+		run.Summary = outcome.Summary
 
-		if result.Status == "matched" {
-			if okNotify, fp := shouldNotify(current, result, finished); okNotify {
-				current.LastNotifiedAt = finished
-				current.LastNotifiedFingerprint = fp
-				payload := notificationPayload{
-					EventID:     current.ID,
-					EventName:   current.Name,
-					RunID:       runID,
-					Status:      result.Status,
-					Summary:     result.Summary,
-					Fingerprint: fp,
-					Time:        finished.Format("2006-01-02 15:04:05"),
-					URL:         extractURLFromData(current.LastDataJSON),
-				}
-				payloadBytes, _ := json.Marshal(payload)
-				for _, ch := range normalizeChannels(current.NotifyChannels) {
-					deliveriesToSend = append(deliveriesToSend, DeliveryRecord{
-						ID:            randomID(),
-						RunID:         runID,
-						EventID:       current.ID,
-						Channel:       ch,
-						Status:        "pending",
-						Attempts:      0,
-						MaxAttempts:   maxRetries,
-						NextAttemptAt: finished,
-						PayloadJSON:   string(payloadBytes),
-						CreatedAt:     finished,
-						UpdatedAt:     finished,
-					})
-				}
-				desktopTitle = current.Name
-				desktopBody = result.Summary
-				if desktopBody == "" {
-					desktopBody = "监控条件已达成"
-				}
+		if okNotify, trigger, fp := evaluateNotification(current, outcome, "", finished); okNotify {
+			current.LastNotifiedAt = finished
+			current.LastNotifiedFingerprint = fp
+			payload := notificationPayload{
+				Event:       trigger,
+				TaskID:      current.ID,
+				TaskName:    current.Name,
+				RunID:       runID,
+				Status:      outcome.Status,
+				Summary:     outcome.Summary,
+				ExitCode:    run.ExitCode,
+				DurationMs:  run.DurationMs,
+				Fingerprint: fp,
+				Time:        finished.Format("2006-01-02 15:04:05"),
+				URL:         extractURLFromData(current.LastDataJSON),
+			}
+			deliveriesToSend = buildDeliveries(current, runID, maxRetries, finished, payload)
+			desktopTitle = fmt.Sprintf("[%s] %s", triggerLabel(trigger), current.Name)
+			desktopBody = outcome.Summary
+			if desktopBody == "" {
+				desktopBody = triggerLabel(trigger)
 			}
 		}
+		if outcome.OutputHash != "" {
+			current.LastOutputHash = outcome.OutputHash
+		}
 
-		// Schedule transitions.
-		if !manual {
+		if !manual && current.Status == StatusActive {
 			if current.Schedule.Kind == "once" {
-				if result.Status == "matched" {
+				if outcome.Status == "matched" {
 					current.Status = StatusMatchedStopped
 				} else {
 					current.Status = StatusCompleted
 				}
 				current.NextRunAt = time.Time{}
-			} else if result.Status == "matched" && current.OnMatch == "stop" {
+			} else if outcome.Status == "matched" && current.OnMatch == "stop" {
 				current.Status = StatusMatchedStopped
 				current.NextRunAt = time.Time{}
-			} else if current.Status == StatusActive {
+			} else {
 				current.NextRunAt = nextRun(current, finished)
-			}
-		} else {
-			// Manual run preserves existing schedule unless matched with onMatch=stop.
-			if result.Status == "matched" && current.OnMatch == "stop" && current.Status == StatusActive {
-				current.Status = StatusMatchedStopped
-				current.NextRunAt = time.Time{}
 			}
 		}
 	}
 
-	s.events[event.ID] = current
-	notifySys := s.settings.SystemNotify
-	desktopFn := s.notifyDesktop
+	s.tasks[task.ID] = current
+	sysNotify := s.settings.SystemNotify
+	notifyDesktop := s.notifyDesktop
 	s.mu.Unlock()
 
 	ctx := context.Background()
-	_ = s.store.SaveEvent(ctx, current)
-	_ = s.store.InsertRun(ctx, run)
-
+	if err := s.store.InsertRun(ctx, run); err != nil {
+		log.Printf("insert run: %v", err)
+	}
+	if err := s.store.SaveTask(ctx, current); err != nil {
+		log.Printf("save task: %v", err)
+	}
 	for _, d := range deliveriesToSend {
-		if err := s.store.SaveDelivery(ctx, d); err == nil {
-			go s.attemptDelivery(d)
+		if err := s.store.SaveDelivery(ctx, d); err != nil {
+			log.Printf("save delivery: %v", err)
+			continue
 		}
+		go s.deliverRecord(d)
 	}
-	if notifySys && desktopFn != nil && desktopTitle != "" {
-		desktopFn(desktopTitle, desktopBody)
+	if sysNotify && notifyDesktop != nil && desktopTitle != "" {
+		notifyDesktop(desktopTitle, desktopBody)
 	}
 	s.emitStateChange()
 }
 
-// ---- Settings, Proxy & Notifications API ----
-
-func (s *MonitorService) GetSettings() AppSettings {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.settings
+func buildDeliveries(task Task, runID string, maxRetries int, now time.Time, payload notificationPayload) []DeliveryRecord {
+	channels := normalizeChannels(task.NotifyChannels)
+	if len(channels) == 0 {
+		return nil
+	}
+	payloadBytes, _ := json.Marshal(payload)
+	out := make([]DeliveryRecord, 0, len(channels))
+	for _, ch := range channels {
+		out = append(out, DeliveryRecord{
+			ID:            randomID(),
+			RunID:         runID,
+			TaskID:        task.ID,
+			Channel:       ch,
+			Status:        "pending",
+			Attempts:      0,
+			MaxAttempts:   maxRetries,
+			NextAttemptAt: now,
+			PayloadJSON:   string(payloadBytes),
+			CreatedAt:     now,
+			UpdatedAt:     now,
+		})
+	}
+	return out
 }
 
-func (s *MonitorService) UpdateSettings(next AppSettings) (AppSettings, error) {
-	switch next.Theme {
-	case "system", "light", "dark":
-	default:
-		next.Theme = "system"
-	}
-	switch next.ProxyMode {
-	case "system", "off", "custom":
-	default:
-		return AppSettings{}, errors.New("代理模式无效")
-	}
-	if next.ProxyMode == "custom" {
-		if _, err := resolveCustomProxyURL(next); err != nil {
-			return AppSettings{}, err
-		}
-	}
-	if next.DefaultTimeoutSec < 1 {
-		next.DefaultTimeoutSec = 30
-	}
-	if next.DefaultMaxRetries < 1 {
-		next.DefaultMaxRetries = 3
-	}
-	if next.MaxConcurrency < 1 {
-		next.MaxConcurrency = 4
-	}
-	if next.MaxConcurrency > 32 {
-		next.MaxConcurrency = 32
-	}
-	if strings.TrimSpace(next.BarkServerURL) == "" {
-		next.BarkServerURL = "https://api.day.app"
-	}
-	if strings.TrimSpace(next.TelegramTemplate) == "" {
-		next.TelegramTemplate = defaultAppSettings().TelegramTemplate
-	}
-
-	s.mu.Lock()
-	prevLogin := s.settings.LaunchAtLogin
-	loginHook := s.setLoginItem
-	s.mu.Unlock()
-
-	if loginHook != nil && prevLogin != next.LaunchAtLogin {
-		if err := loginHook(next.LaunchAtLogin); err != nil {
-			log.Printf("set open at login: %v", err)
-		}
-	}
-
-	if err := s.store.SaveAppSettings(context.Background(), next); err != nil {
-		return AppSettings{}, err
-	}
-
-	s.mu.Lock()
-	oldConc := cap(s.sem)
-	s.settings = next
-	if next.MaxConcurrency != oldConc {
-		s.sem = make(chan struct{}, next.MaxConcurrency)
-	}
-	s.mu.Unlock()
-
-	s.emitStateChange()
-	return next, nil
-}
-
-func (s *MonitorService) TestNotification(channel string) error {
-	channel = strings.ToLower(strings.TrimSpace(channel))
-	if channel != "telegram" && channel != "bark" {
-		return errors.New("不支持的通知渠道")
-	}
-	payload := notificationPayload{
-		EventID:   "test",
-		EventName: "Event Monitor 测试通知",
-		RunID:     "test",
-		Status:    "matched",
-		Summary:   "这是一条测试通知，说明当前渠道与网络代理配置正常。",
-		Time:      time.Now().Format("2006-01-02 15:04:05"),
-	}
-	return s.dispatchChannel(context.Background(), channel, payload)
-}
-
-func (s *MonitorService) RetryDelivery(deliveryID string) error {
-	d, ok, err := s.store.GetDelivery(context.Background(), strings.TrimSpace(deliveryID))
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return errors.New("找不到该通知记录")
-	}
-	d.Status = "pending"
-	d.Attempts = 0
-	d.NextAttemptAt = time.Now()
-	d.UpdatedAt = time.Now()
-	if err := s.store.SaveDelivery(context.Background(), d); err != nil {
-		return err
-	}
-	go s.attemptDelivery(d)
-	return nil
-}
-
-func (s *MonitorService) dispatchChannel(ctx context.Context, channel string, payload notificationPayload) error {
-	s.mu.Lock()
-	settings := s.settings
-	tgBase := s.telegramAPIBase
-	s.mu.Unlock()
-
-	client, err := buildHTTPClient(settings, 15*time.Second)
-	if err != nil {
-		return err
-	}
-	switch channel {
-	case "telegram":
-		return sendTelegram(ctx, client, tgBase, settings, payload)
-	case "bark":
-		return sendBark(ctx, client, settings, payload)
-	default:
-		return errors.New("未知通知渠道")
-	}
-}
-
-func (s *MonitorService) processDueDeliveries(now time.Time) {
+func (s *TaskService) tickDeliveries(now time.Time) {
 	due, err := s.store.ListDueDeliveries(context.Background(), now)
 	if err != nil {
 		return
 	}
 	for _, d := range due {
-		go s.attemptDelivery(d)
+		go s.deliverRecord(d)
 	}
 }
 
-func (s *MonitorService) attemptDelivery(d DeliveryRecord) {
+func (s *TaskService) deliverRecord(d DeliveryRecord) {
 	s.mu.Lock()
 	if s.deliveryActive[d.ID] {
 		s.mu.Unlock()
 		return
 	}
 	s.deliveryActive[d.ID] = true
+	settings := s.settings
+	tgBase := s.telegramAPIBase
 	s.mu.Unlock()
+
 	defer func() {
 		s.mu.Lock()
 		delete(s.deliveryActive, d.ID)
@@ -1036,9 +1382,9 @@ func (s *MonitorService) attemptDelivery(d DeliveryRecord) {
 	_ = json.Unmarshal([]byte(d.PayloadJSON), &payload)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
+	err := sendDelivery(ctx, settings, tgBase, d.Channel, payload)
+	cancel()
 
-	err := s.dispatchChannel(ctx, d.Channel, payload)
 	now := time.Now()
 	d.Attempts++
 	d.UpdatedAt = now
@@ -1047,302 +1393,59 @@ func (s *MonitorService) attemptDelivery(d DeliveryRecord) {
 		d.LastError = ""
 		d.NextAttemptAt = time.Time{}
 	} else {
-		s.mu.Lock()
-		settings := s.settings
-		s.mu.Unlock()
-		d.LastError = redactSecrets(settings, err.Error())
-		maxAttempts := d.MaxAttempts
-		if maxAttempts <= 0 {
-			maxAttempts = 3
-		}
-		if d.Attempts < maxAttempts {
-			d.Status = "pending"
-			d.NextAttemptAt = now.Add(deliveryBackoff(d.Attempts))
-		} else {
+		d.LastError = redactSecrets(settings, nil, err.Error())
+		if d.Attempts >= d.MaxAttempts {
 			d.Status = "failed"
 			d.NextAttemptAt = time.Time{}
+		} else {
+			d.Status = "pending"
+			backoff := time.Duration(10*(1<<(d.Attempts-1))) * time.Second
+			d.NextAttemptAt = now.Add(backoff)
 		}
 	}
 	_ = s.store.SaveDelivery(context.Background(), d)
+	s.emitStateChange()
 }
 
-// ---- Updates API ----
-
-func (s *MonitorService) GetAppVersion() string {
-	return currentAppVersion(s.appVersion)
-}
-
-func (s *MonitorService) GetUpdateProgress() UpdateProgress {
-	s.updateMu.Lock()
-	defer s.updateMu.Unlock()
-	return s.updateProgress
-}
-
-func (s *MonitorService) setUpdateProgress(p UpdateProgress) {
-	s.updateMu.Lock()
-	s.updateProgress = p
-	s.updateMu.Unlock()
-}
-
-func (s *MonitorService) resolveBundlePath() (string, bool) {
-	if strings.TrimSpace(s.bundlePath) != "" {
-		return s.bundlePath, true
-	}
-	return currentAppBundlePath()
-}
-
-func (s *MonitorService) CheckForUpdate() (UpdateInfo, error) {
-	s.mu.Lock()
-	settings := s.settings
-	apiBase := s.githubAPIBase
-	s.mu.Unlock()
-
-	curVer := s.GetAppVersion()
-	client, err := buildHTTPClient(settings, 15*time.Second)
-	if err != nil {
-		return UpdateInfo{}, err
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-
-	rel, err := fetchLatestGitHubRelease(ctx, client, apiBase, githubRepoSlug)
-	if err != nil {
-		return UpdateInfo{}, err
-	}
-
-	latestVer := strings.TrimPrefix(strings.TrimSpace(rel.TagName), "v")
-	if latestVer == "" {
-		latestVer = strings.TrimSpace(rel.Name)
-	}
-	hasUpdate := latestVer != "" && compareSemver(curVer, latestVer) < 0
-
-	zipAsset, sumsAsset := selectMacOSZipAsset(rel.Assets, runtime.GOARCH)
-	info := UpdateInfo{
-		CurrentVersion: curVer,
-		LatestVersion:  latestVer,
-		HasUpdate:      hasUpdate,
-		ReleaseName:    rel.Name,
-		ReleaseNotes:   strings.TrimSpace(rel.Body),
-		ReleaseURL:     rel.HTMLURL,
-		PublishedAt:    rel.PublishedAt,
-	}
-	if info.ReleaseName == "" {
-		info.ReleaseName = rel.TagName
-	}
-	if info.ReleaseURL == "" {
-		info.ReleaseURL = "https://github.com/" + githubRepoSlug + "/releases"
-	}
-	if zipAsset != nil {
-		info.AssetName = zipAsset.Name
-		info.DownloadURL = zipAsset.BrowserDownloadURL
-		info.AssetSize = zipAsset.Size
-	}
-	if sumsAsset != nil {
-		info.SumsURL = sumsAsset.BrowserDownloadURL
-	}
-
-	bundlePath, inBundle := s.resolveBundlePath()
-	switch {
-	case !hasUpdate:
-		info.CanAutoInstall = false
-	case info.DownloadURL == "":
-		info.CanAutoInstall = false
-		info.CannotInstallReason = "该版本 Release 未附带适用于当前 macOS 架构的 .zip 安装包，请前往浏览器下载"
-	case !inBundle:
-		info.CanAutoInstall = false
-		info.CannotInstallReason = "当前处于开发模式运行（非 .app 应用包），请前往浏览器下载安装"
-	case !canWriteBundleParent(bundlePath):
-		info.CanAutoInstall = false
-		info.CannotInstallReason = "应用所在目录无写入权限，请前往浏览器手动下载替换"
-	default:
-		info.CanAutoInstall = true
-	}
-
-	s.updateMu.Lock()
-	copied := info
-	s.latestUpdate = &copied
-	s.updateMu.Unlock()
-
-	return info, nil
-}
-
-func (s *MonitorService) InstallUpdate() error {
-	s.updateMu.Lock()
-	if s.updateProgress.Stage == "downloading" || s.updateProgress.Stage == "verifying" || s.updateProgress.Stage == "installing" {
-		s.updateMu.Unlock()
-		return errors.New("正在下载或安装更新，请稍候")
-	}
-	cached := s.latestUpdate
-	s.updateMu.Unlock()
-
-	var info UpdateInfo
-	if cached != nil && cached.HasUpdate && cached.DownloadURL != "" {
-		info = *cached
-	} else {
-		var err error
-		info, err = s.CheckForUpdate()
-		if err != nil {
-			s.setUpdateProgress(UpdateProgress{Stage: "error", Error: err.Error(), Message: "检查更新失败"})
-			return err
-		}
-	}
-	if !info.HasUpdate {
-		return errors.New("当前已是最新版本")
-	}
-	if !info.CanAutoInstall {
-		if info.CannotInstallReason != "" {
-			return errors.New(info.CannotInstallReason)
-		}
-		return errors.New("当前环境不支持一键安装，请前往浏览器下载")
-	}
-	bundlePath, ok := s.resolveBundlePath()
-	if !ok {
-		return errors.New("未找到当前运行的 .app 应用包")
-	}
-
-	s.mu.Lock()
-	settings := s.settings
-	relaunch := s.relaunchApp
-	s.mu.Unlock()
-
-	client, err := buildHTTPClient(settings, 10*time.Minute)
-	if err != nil {
-		s.setUpdateProgress(UpdateProgress{Stage: "error", Error: err.Error(), Message: "网络客户端初始化失败"})
-		return err
-	}
-
-	tmpDir, err := os.MkdirTemp("", "event-monitor-dl-*")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(tmpDir)
-
-	zipPath := filepath.Join(tmpDir, info.AssetName)
-	s.setUpdateProgress(UpdateProgress{
-		Stage:      "downloading",
-		Percent:    0,
-		TotalBytes: info.AssetSize,
-		Message:    fmt.Sprintf("正在下载 v%s…", info.LatestVersion),
-	})
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-	defer cancel()
-
-	actualSHA, err := downloadFileWithSHA256(ctx, client, info.DownloadURL, zipPath, info.AssetSize, func(done, total int64) {
-		pct := 0
-		if total > 0 {
-			pct = int(done * 100 / total)
-			if pct > 100 {
-				pct = 100
-			}
-		}
-		s.setUpdateProgress(UpdateProgress{
-			Stage:           "downloading",
-			Percent:         pct,
-			DownloadedBytes: done,
-			TotalBytes:      total,
-			Message:         fmt.Sprintf("正在下载 v%s…", info.LatestVersion),
-		})
-	})
-	if err != nil {
-		s.setUpdateProgress(UpdateProgress{Stage: "error", Error: err.Error(), Message: "下载失败"})
-		return err
-	}
-
-	if info.SumsURL != "" {
-		s.setUpdateProgress(UpdateProgress{
-			Stage:   "verifying",
-			Percent: 100,
-			Message: "正在校验 SHA-256 完整性…",
-		})
-		expectedSHA, err := fetchExpectedSHA256(ctx, client, info.SumsURL, info.AssetName)
-		if err != nil {
-			s.setUpdateProgress(UpdateProgress{Stage: "error", Error: err.Error(), Message: "校验文件下载失败"})
-			return err
-		}
-		if expectedSHA != "" && !strings.EqualFold(expectedSHA, actualSHA) {
-			err := errors.New("更新包 SHA-256 校验不匹配，已中止安装")
-			s.setUpdateProgress(UpdateProgress{Stage: "error", Error: err.Error(), Message: "完整性校验失败"})
-			return err
-		}
-	}
-
-	s.setUpdateProgress(UpdateProgress{
-		Stage:   "installing",
-		Percent: 100,
-		Message: "正在解压并替换应用…",
-	})
-	if err := installAppBundleFromZip(zipPath, bundlePath); err != nil {
-		s.setUpdateProgress(UpdateProgress{Stage: "error", Error: err.Error(), Message: "安装失败"})
-		return err
-	}
-
-	s.setUpdateProgress(UpdateProgress{
-		Stage:   "restarting",
-		Percent: 100,
-		Message: fmt.Sprintf("已更新至 v%s，正在重启应用…", info.LatestVersion),
-	})
-
-	if relaunch != nil {
-		go func() {
-			time.Sleep(600 * time.Millisecond)
-			relaunch()
-		}()
-	} else {
-		s.setUpdateProgress(UpdateProgress{
-			Stage:   "done",
-			Percent: 100,
-			Message: fmt.Sprintf("已更新至 v%s，请重启应用生效", info.LatestVersion),
-		})
-	}
-	return nil
-}
-
-func (s *MonitorService) OpenReleaseURL(rawURL string) error {
-	rawURL = strings.TrimSpace(rawURL)
-	if rawURL == "" {
-		rawURL = "https://github.com/" + githubRepoSlug + "/releases"
-	}
-	if !strings.HasPrefix(rawURL, "https://") && !strings.HasPrefix(rawURL, "http://") {
-		return errors.New("无效的链接地址")
-	}
-	s.mu.Lock()
-	opener := s.openExternal
-	s.mu.Unlock()
-	if opener == nil {
-		return errors.New("当前环境不支持打开外部浏览器")
-	}
-	return opener(rawURL)
-}
-
-// ---- Helpers ----
-
-func nextRun(event Event, now time.Time) time.Time {
-	if event.Schedule.Kind == "once" {
-		if event.Schedule.StartAt != "" {
-			if t, err := time.Parse(time.RFC3339, event.Schedule.StartAt); err == nil && t.After(now) {
-				return t
+func nextRun(task Task, now time.Time) time.Time {
+	switch task.Schedule.Kind {
+	case "manual":
+		return time.Time{}
+	case "once":
+		if s := strings.TrimSpace(task.Schedule.StartAt); s != "" {
+			if t, err := time.Parse(time.RFC3339, s); err == nil {
+				if t.After(now) {
+					return t
+				}
+				return now
 			}
 		}
 		return now
+	case "cron":
+		if t, err := nextCronTime(task.Schedule.CronExpr, now); err == nil {
+			return t
+		}
+		return now.Add(time.Minute)
+	default: // "interval"
+		every := task.Schedule.EverySeconds
+		if every < 1 {
+			every = 300
+		}
+		return now.Add(time.Duration(every) * time.Second)
 	}
-	interval := time.Duration(event.Schedule.EverySeconds) * time.Second
-	if interval < time.Second {
-		interval = time.Second
-	}
-	return now.Add(interval)
 }
 
-func compactJSON(value json.RawMessage) string {
-	if len(value) == 0 {
-		return "{}"
+func normalizeChannels(channels []string) []string {
+	seen := make(map[string]bool)
+	out := make([]string, 0, len(channels))
+	for _, ch := range channels {
+		ch = strings.ToLower(strings.TrimSpace(ch))
+		if (ch == "telegram" || ch == "bark" || ch == "webhook" || ch == "email") && !seen[ch] {
+			seen[ch] = true
+			out = append(out, ch)
+		}
 	}
-	var compact bytes.Buffer
-	if json.Compact(&compact, value) != nil {
-		return "{}"
-	}
-	return compact.String()
+	return out
 }
 
 func randomID() string {
@@ -1350,5 +1453,5 @@ func randomID() string {
 	if _, err := rand.Read(b[:]); err != nil {
 		return fmt.Sprintf("%d", time.Now().UnixNano())
 	}
-	return fmt.Sprintf("%x", b)
+	return fmt.Sprintf("%x", b[:])
 }

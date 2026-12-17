@@ -19,7 +19,7 @@ usage() {
   cat <<'EOF'
 Usage: ./scripts/package.sh [options]
 
-Build and package Event Monitor for macOS (.app, .dmg, .zip, SHA256SUMS.txt).
+Build and package TaskPod for macOS (.app, .dmg, .zip, SHA256SUMS.txt).
 
 Options:
   --platform <target>   Target platform: darwin/arm64 (default), darwin/amd64, darwin/universal
@@ -88,22 +88,22 @@ for cmd in go bun codesign ditto shasum; do
 done
 
 APP_NAME="$(sed -nE 's/^[[:space:]]*name:[[:space:]]*"([^"]+)".*/\1/p' mygo.config.ts | head -n 1)"
-APP_NAME="${APP_NAME:-Event Monitor}"
+APP_NAME="${APP_NAME:-TaskPod}"
 
 if [[ -z "$VERSION" ]]; then
   VERSION="$(sed -nE 's/^[[:space:]]*version:[[:space:]]*"([^"]+)".*/\1/p' mygo.config.ts | head -n 1)"
-  VERSION="${VERSION:-0.1.0}"
+  VERSION="${VERSION:-1.0.0}"
 fi
 
 PLATFORM_DIR="${PLATFORM//\//-}"
 ARCH_LABEL="${PLATFORM#darwin/}"
 if [[ "$ARCH_LABEL" == "universal" ]]; then
-  ARTIFACT_BASE="event-monitor-${VERSION}-universal"
+  ARTIFACT_BASE="taskpod-${VERSION}-universal"
 else
-  ARTIFACT_BASE="event-monitor-${VERSION}-${ARCH_LABEL}"
+  ARTIFACT_BASE="taskpod-${VERSION}-${ARCH_LABEL}"
 fi
 
-echo "==> Event Monitor packaging"
+echo "==> TaskPod packaging"
 echo "    platform : ${PLATFORM}"
 echo "    version  : ${VERSION}"
 echo "    sign     : ${SIGN_IDENTITY}"
@@ -147,7 +147,7 @@ if [[ "$SKIP_DMG" -eq 0 ]]; then
   echo "==> Creating ${DMG_PATH}"
   rm -f "$DMG_PATH"
 
-  STAGING_DIR="$(mktemp -d "${TMPDIR:-/tmp}/event-monitor-dmg.XXXXXX")"
+  STAGING_DIR="$(mktemp -d "${TMPDIR:-/tmp}/taskpod-dmg.XXXXXX")"
   cleanup() { rm -rf "$STAGING_DIR"; }
   trap cleanup EXIT
 
@@ -160,12 +160,12 @@ if [[ "$SKIP_DMG" -eq 0 ]]; then
   if diskutil image create from 2>&1 | grep -q "diskutil image create from"; then
     diskutil image create from \
       --format UDZO \
-      --volumeName "Event Monitor" \
+      --volumeName "$APP_NAME" \
       "$DMG_SRC" \
       "$TMP_DMG" >/dev/null
   else
     hdiutil create \
-      -volname "Event Monitor" \
+      -volname "$APP_NAME" \
       -srcfolder "$DMG_SRC" \
       -ov \
       -format UDZO \
@@ -185,7 +185,7 @@ if [[ "${#ARTIFACTS[@]}" -gt 0 ]]; then
     cd "$OUT_DIR"
     rm -f SHA256SUMS.txt
     shopt -s nullglob
-    for file in "event-monitor-${VERSION}-"*.zip "event-monitor-${VERSION}-"*.dmg; do
+    for file in "taskpod-${VERSION}-"*.zip "taskpod-${VERSION}-"*.dmg; do
       shasum -a 256 "$file" >> SHA256SUMS.txt
     done
   )

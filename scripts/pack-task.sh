@@ -11,21 +11,21 @@ TARGETS=()
 
 usage() {
   cat <<'EOF'
-Usage: ./scripts/pack-monitor.sh [options] <monitor-dir>...
-       ./scripts/pack-monitor.sh --all [options]
+Usage: ./scripts/pack-task.sh [options] <task-dir>...
+       ./scripts/pack-task.sh --all [options]
 
-Validate and package Event Monitor event directories into importable .zip packages.
+Validate and package TaskPod task directories into importable .zip packages.
 
 Options:
-  --all                 Package every subdirectory containing manifest.json under monitors/
-  --out <dir>           Output directory for generated .zip files (default: monitors/dist)
-  --test                Dry-run each entry script with sample stdin JSON and verify protocol output
+  --all                 Package every subdirectory containing manifest.json under tasks/
+  --out <dir>           Output directory for generated .zip files (default: tasks/dist)
+  --test                Dry-run each entry script and verify exit code / protocol output
   -h, --help            Show this help message
 
 Examples:
-  ./scripts/pack-monitor.sh monitors/ppflight-lift-s3
-  ./scripts/pack-monitor.sh --test examples/hello-monitor --out build/monitors
-  ./scripts/pack-monitor.sh --all
+  ./scripts/pack-task.sh examples/hello-shell
+  ./scripts/pack-task.sh --test examples/hello-python --out build/tasks
+  ./scripts/pack-task.sh --all
 EOF
 }
 
@@ -60,21 +60,21 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ "$PACK_ALL" -eq 1 ]]; then
-  if [[ -d "${ROOT_DIR}/monitors" ]]; then
+  if [[ -d "${ROOT_DIR}/tasks" ]]; then
     while IFS= read -r manifest; do
       TARGETS+=("$(dirname "$manifest")")
-    done < <(find "${ROOT_DIR}/monitors" -mindepth 2 -maxdepth 2 -name manifest.json | sort)
+    done < <(find "${ROOT_DIR}/tasks" -mindepth 2 -maxdepth 2 -name manifest.json | sort)
   fi
 fi
 
 if [[ "${#TARGETS[@]}" -eq 0 ]]; then
-  echo "error: no monitor directory specified (pass a path or --all)" >&2
+  echo "error: no task directory specified (pass a path or --all)" >&2
   usage >&2
   exit 1
 fi
 
 if [[ -z "$OUT_DIR" ]]; then
-  OUT_DIR="${ROOT_DIR}/monitors/dist"
+  OUT_DIR="${ROOT_DIR}/tasks/dist"
 fi
 
 if ! command -v python3 >/dev/null 2>&1; then
@@ -86,6 +86,7 @@ python3 - "$OUT_DIR" "$RUN_TEST" "${TARGETS[@]}" <<'PY'
 import json
 import os
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -108,12 +109,18 @@ def fail(msg: str):
 
 def safe_slug(name: str) -> str:
     slug = re.sub(r"[^a-zA-Z0-9._\-\u4e00-\u9fff]+", "-", name).strip("-")
-    return slug or "monitor"
+    return slug or "task"
+
+
+def normalize_runtime(rt: str) -> str:
+    if rt == "executable":
+        return "binary"
+    return rt
 
 
 def validate_and_pack(src_dir: Path):
     if not src_dir.is_dir():
-        fail(f"monitor directory does not exist: {src_dir}")
+        fail(f"task directory does not exist: {src_dir}")
 
     manifest_path = src_dir / "manifest.json"
     if not manifest_path.is_file():
@@ -128,9 +135,13 @@ def validate_and_pack(src_dir: Path):
     if not entry:
         fail(f"{src_dir.name}: manifest.json missing 'entry'")
 
-    runtime = str(manifest.get("runtime") or "shell").strip()
-    if runtime not in ("shell", "executable"):
-        fail(f"{src_dir.name}: manifest.json 'runtime' must be 'shell' or 'executable', got {runtime!r}")
+    runtime = normalize_runtime(str(manifest.get("runtime") or "shell").strip())
+    if runtime not in ("shell", "python", "binary"):
+        fail(f"{src_dir.name}: manifest.json 'runtime' must be shell, python, or binary, got {runtime!r}")
+
+    output_mode = str(manifest.get("output_mode") or "auto").strip()
+    if output_mode not in ("auto", "plain", "protocol"):
+        fail(f"{src_dir.name}: manifest.json 'output_mode' must be auto, plain, or protocol, got {output_mode!r}")
 
     entry_path = (src_dir / entry).resolve()
     try:
@@ -145,29 +156,38 @@ def validate_and_pack(src_dir: Path):
     if len(entry_bytes) == 0:
         fail(f"{src_dir.name}: entry file is empty: {entry}")
 
-    if runtime == "executable" and not entry_bytes.startswith(b"#!") and not os.access(entry_path, os.X_OK):
-        print(f"warn: {src_dir.name}/{entry} has runtime='executable' without a shebang (#!)", file=sys.stderr)
-
     sched = manifest.get("default_schedule")
     if sched is not None:
         kind = sched.get("kind")
-        if kind not in ("interval", "once"):
+        if kind not in ("interval", "cron", "once", "manual"):
             fail(f"{src_dir.name}: invalid default_schedule.kind: {kind!r}")
         if kind == "interval" and int(sched.get("every_seconds") or 0) < 1:
             fail(f"{src_dir.name}: default_schedule.every_seconds must be >= 1")
+        if kind == "cron" and not str(sched.get("cron_expr") or "").strip():
+            fail(f"{src_dir.name}: default_schedule.cron_expr is required for cron")
 
     if run_test:
         print(f"==> Testing {src_dir.name} ({runtime}: {entry})")
         sample_in = json.dumps({
+            "task_id": "pack-test",
             "event_id": "pack-test",
             "run_id": "pack-test-1",
             "now": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "previous_state": {},
             "config": {},
         })
-        cmd = [str(entry_path)] if runtime == "executable" else ["/bin/sh", str(entry_path)]
-        if runtime == "executable":
+        interpreter = str(manifest.get("interpreter") or "").strip()
+        args = [str(a) for a in (manifest.get("args") or [])]
+        if runtime == "binary":
             os.chmod(entry_path, entry_path.stat().st_mode | stat.S_IXUSR)
+            cmd = [str(entry_path), *args]
+        elif runtime == "python":
+            interp_parts = shlex.split(interpreter) if interpreter else ["python3"]
+            cmd = [*interp_parts, str(entry_path), *args]
+        else:
+            interp_parts = shlex.split(interpreter) if interpreter else ["/bin/zsh"]
+            cmd = [*interp_parts, str(entry_path), *args]
+
         timeout = int(manifest.get("timeout_seconds") or 30)
         proc = subprocess.run(
             cmd,
@@ -179,13 +199,17 @@ def validate_and_pack(src_dir: Path):
         )
         if proc.returncode != 0:
             fail(f"{src_dir.name}: test exited with code {proc.returncode}: {proc.stderr.strip()}")
-        try:
-            out = json.loads(proc.stdout.strip())
-        except Exception as e:
-            fail(f"{src_dir.name}: stdout is not valid JSON ({e}): {proc.stdout[:200]!r}")
-        if out.get("status") not in ("matched", "not_matched", "error"):
-            fail(f"{src_dir.name}: invalid status in output: {out.get('status')!r}")
-        print(f"    status={out['status']} summary={out.get('summary', '')!r}")
+        raw_out = proc.stdout.strip()
+        if output_mode == "protocol":
+            try:
+                out = json.loads(raw_out)
+            except Exception as e:
+                fail(f"{src_dir.name}: stdout is not valid JSON ({e}): {raw_out[:200]!r}")
+            if out.get("status") not in ("matched", "not_matched"):
+                fail(f"{src_dir.name}: invalid status in output: {out.get('status')!r}")
+            print(f"    protocol status={out['status']} summary={out.get('summary', '')!r}")
+        else:
+            print(f"    ok exit=0 output={raw_out[:120]!r}")
 
     out_dir.mkdir(parents=True, exist_ok=True)
     pkg_root = safe_slug(src_dir.name)

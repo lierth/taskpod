@@ -14,7 +14,7 @@ var trayMark []byte
 var trayAction = mygo.NewEvent[string]("trayAction")
 
 type appShell struct {
-	service   *MonitorService
+	service   *TaskService
 	window    *mygo.Window
 	tray      *mygo.Tray
 	trayTitle string
@@ -45,15 +45,15 @@ func (a *appShell) toggleWindow() {
 }
 
 func trayStatus(sum TraySummary) string {
-	line := fmt.Sprintf("监控中 %d", sum.ActiveCount)
+	line := fmt.Sprintf("定时 %d", sum.ActiveCount)
 	if sum.RunningCount > 0 {
 		line += fmt.Sprintf(" · 运行中 %d", sum.RunningCount)
 	}
-	if sum.PausedCount > 0 {
-		line += fmt.Sprintf(" · 已暂停 %d", sum.PausedCount)
+	if sum.ManualCount > 0 {
+		line += fmt.Sprintf(" · 手动 %d", sum.ManualCount)
 	}
-	if sum.MatchedCount > 0 {
-		line += fmt.Sprintf(" · 已匹配 %d", sum.MatchedCount)
+	if sum.PausedCount > 0 {
+		line += fmt.Sprintf(" · 暂停 %d", sum.PausedCount)
 	}
 	if sum.ErrorCount > 0 {
 		line += fmt.Sprintf(" · 异常 %d", sum.ErrorCount)
@@ -63,6 +63,7 @@ func trayStatus(sum TraySummary) string {
 
 func (a *appShell) buildTrayMenu() *mygo.Menu {
 	sum := a.service.GetSummary()
+	tasks := a.service.ListTasks()
 	open := func(action string) func(*mygo.MenuItem, *mygo.Window) {
 		return func(*mygo.MenuItem, *mygo.Window) {
 			a.showWindow()
@@ -78,17 +79,46 @@ func (a *appShell) buildTrayMenu() *mygo.Menu {
 		log.Printf("tray menu icon: %v", err)
 	}
 	items := []*mygo.MenuItem{
-		{Label: "打开 Event Monitor", Icon: icon, Subtitle: trayStatus(sum), Click: open("")},
-		{Label: "导入事件…", Accelerator: "CmdOrCtrl+I", Click: open("import")},
+		{Label: "打开 TaskPod", Icon: icon, Subtitle: trayStatus(sum), Click: open("")},
+		{Label: "新建 / 导入任务…", Accelerator: "CmdOrCtrl+N", Click: open("create")},
 		mygo.Separator(),
 	}
+
+	// Quick-run list (up to 5 non-archived tasks).
+	var quickItems []*mygo.MenuItem
+	for _, t := range tasks {
+		if t.Status == StatusArchived {
+			continue
+		}
+		taskID := t.ID
+		label := fmt.Sprintf("运行：%s", t.Name)
+		quickItems = append(quickItems, &mygo.MenuItem{
+			Label:    label,
+			Disabled: t.IsRunning,
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				go func() {
+					if err := a.service.RunTaskNow(taskID); err != nil {
+						log.Printf("tray run task %s: %v", taskID, err)
+					}
+				}()
+			},
+		})
+		if len(quickItems) >= 5 {
+			break
+		}
+	}
+	if len(quickItems) > 0 {
+		items = append(items, quickItems...)
+		items = append(items, mygo.Separator())
+	}
+
 	if sum.ActiveCount+sum.PausedCount+sum.ErrorCount > 0 {
 		items = append(items,
 			&mygo.MenuItem{Label: "全部暂停", Disabled: sum.ActiveCount == 0, Click: func(*mygo.MenuItem, *mygo.Window) {
-				go a.runBatch(a.service.PauseAllEvents)
+				go a.runBatch(a.service.PauseAllTasks)
 			}},
 			&mygo.MenuItem{Label: "全部恢复", Disabled: sum.PausedCount+sum.ErrorCount == 0, Click: func(*mygo.MenuItem, *mygo.Window) {
-				go a.runBatch(a.service.ResumeAllEvents)
+				go a.runBatch(a.service.ResumeAllTasks)
 			}},
 			mygo.Separator(),
 		)
@@ -97,66 +127,62 @@ func (a *appShell) buildTrayMenu() *mygo.Menu {
 		&mygo.MenuItem{Label: "设置…", Accelerator: "CmdOrCtrl+,", Click: open("settings")},
 		&mygo.MenuItem{Label: "检查更新…", Click: open("update")},
 		mygo.Separator(),
-		&mygo.MenuItem{Label: "退出 Event Monitor", Role: mygo.RoleQuit},
+		&mygo.MenuItem{Label: "退出 TaskPod", Role: mygo.RoleQuit},
 	))
 }
 
 func (a *appShell) runBatch(run func() error) {
 	if err := run(); err != nil {
-		log.Printf("tray: %v", err)
-	}
-}
-
-func (a *appShell) applyPolicy(target mygo.ActivationPolicy) {
-	if a.policy == target {
-		return
-	}
-	a.policy = target
-	mygo.App.SetActivationPolicy(target)
-	if a.window != nil && a.window.IsVisible() {
-		a.window.Focus()
+		log.Printf("tray batch: %v", err)
 	}
 }
 
 func (a *appShell) syncTray() {
-	if a.quitting {
-		return
+	cfg := a.service.GetSettings()
+	desiredPolicy := mygo.ActivationPolicyRegular
+	if cfg.ShowInMenuBar {
+		desiredPolicy = mygo.ActivationPolicyAccessory
 	}
-	settings := a.service.GetSettings()
-	if !settings.ShowInMenuBar {
+	if desiredPolicy != a.policy {
+		a.policy = desiredPolicy
+		mygo.App.SetActivationPolicy(desiredPolicy)
+		if desiredPolicy == mygo.ActivationPolicyRegular {
+			a.showWindow()
+		}
+	}
+
+	if !cfg.ShowInMenuBar {
 		if a.tray != nil {
 			a.tray.Destroy()
 			a.tray = nil
 			a.trayTitle = ""
 		}
-		a.applyPolicy(mygo.ActivationPolicyRegular)
+		a.showWindow()
 		return
-	}
-	a.applyPolicy(mygo.ActivationPolicyAccessory)
-	if a.tray == nil {
-		tray, err := mygo.NewTray(mygo.TrayOptions{
-			ID:             "event-monitor",
-			Icon:           trayMark,
-			IconIsTemplate: true,
-		})
-		if err != nil {
-			log.Printf("tray: %v", err)
-			return
-		}
-		tray.OnRightClick(a.toggleWindow)
-		tray.OnClick(func() {
-			menu := a.buildTrayMenu()
-			tray.SetMenu(menu)
-			defer tray.SetMenu(nil)
-			tray.PopUpMenu()
-		})
-		a.tray = tray
 	}
 
 	sum := a.service.GetSummary()
-	a.tray.SetToolTip("Event Monitor · " + trayStatus(sum) + "\n单击打开菜单，右键显示或隐藏窗口")
+	if a.tray == nil {
+		tray, err := mygo.NewTray(mygo.TrayOptions{
+			ID:             "taskpod",
+			Icon:           trayMark,
+			IconIsTemplate: true,
+			ToolTip:        "TaskPod",
+			Menu:           a.buildTrayMenu(),
+		})
+		if err != nil {
+			log.Printf("create tray: %v", err)
+			return
+		}
+		a.tray = tray
+		a.tray.OnClick(func() {
+			a.toggleWindow()
+		})
+	} else {
+		a.tray.SetMenu(a.buildTrayMenu())
+	}
 
-	// A transient running count would move nearby menu bar icons every run.
+	a.tray.SetToolTip("TaskPod · " + trayStatus(sum))
 	nextTitle := ""
 	if sum.ErrorCount > 0 {
 		nextTitle = fmt.Sprintf("!%d", sum.ErrorCount)
@@ -168,14 +194,14 @@ func (a *appShell) syncTray() {
 }
 
 func main() {
-	mygo.App.SetName("Event Monitor")
+	mygo.App.SetName("TaskPod")
 	if !mygo.App.RequestSingleInstanceLock() {
 		return
 	}
 
-	service, err := newMonitorService()
+	service, err := newTaskService()
 	if err != nil {
-		log.Fatalf("init monitor service: %v", err)
+		log.Fatalf("init task service: %v", err)
 	}
 	mygo.Bind(service)
 
@@ -199,9 +225,21 @@ func main() {
 	service.pickDirectory = func() (string, error) {
 		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
 			Parent:      shell.window,
-			Title:       "选择事件包目录",
+			Title:       "选择任务包目录",
 			ButtonLabel: "导入目录",
 			Directory:   true,
+		})
+		if err != nil || len(paths) == 0 {
+			return "", err
+		}
+		return paths[0], nil
+	}
+	service.pickFile = func() (string, error) {
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+			Parent:      shell.window,
+			Title:       "选择可执行文件或脚本",
+			ButtonLabel: "选择",
+			Directory:   false,
 		})
 		if err != nil || len(paths) == 0 {
 			return "", err
@@ -218,7 +256,7 @@ func main() {
 		n := mygo.NewNotification(mygo.NotificationOptions{
 			Title: title,
 			Body:  body,
-			Group: "event-monitor",
+			Group: "taskpod",
 		})
 		_ = n.Show()
 	}
@@ -241,11 +279,11 @@ func main() {
 	mygo.App.WhenReady(func() {
 		startHidden := mygo.App.WasOpenedAtLogin()
 		shell.window = mygo.NewWindow(mygo.WindowOptions{
-			Title:           "Event Monitor",
-			Width:           1040,
-			Height:          740,
-			MinWidth:        760,
-			MinHeight:       520,
+			Title:           "TaskPod",
+			Width:           1060,
+			Height:          750,
+			MinWidth:        780,
+			MinHeight:       540,
 			BackgroundColor: "light-dark(#f4f4f6, #1a1a1e)",
 			TitleBarStyle:   mygo.TitleBarHiddenInset,
 			StateKey:        "main",

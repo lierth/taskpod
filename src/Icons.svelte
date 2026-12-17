@@ -27,23 +27,29 @@
     | "file-text"
     | "rotate-ccw"
     | "chevron-down"
-    | "trash";
+    | "trash"
+    | "code"
+    | "terminal"
+    | "clock"
+    | "link"
+    | "mail";
   export let size = 15;
 </script>
 
 {#if name === "logo"}
   <svg class="brand-svg" width={size} height={size} viewBox="0 0 44 44" fill="none" aria-hidden="true">
     <path
-      class="logo-arc"
-      fill="currentColor"
-      d="M 20.40 7.80 A 15.80 15.80 0 1 0 36.20 23.60 A 2.60 2.60 0 0 0 31.00 23.60 A 10.60 10.60 0 1 1 20.40 13.00 A 2.60 2.60 0 0 0 20.40 7.80 Z"
+      stroke="currentColor"
+      stroke-width="4.2"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      d="M 24.5 10 H 16 A 8 8 0 0 0 8 18 V 28 A 8 8 0 0 0 16 36 H 26 A 8 8 0 0 0 34 28 V 19.5"
     />
-    <g class="logo-sweep">
-      <path
-        fill="currentColor"
-        d="M 20.40 17.60 A 6.00 6.00 0 1 0 20.40 29.60 A 6.00 6.00 0 1 0 20.40 17.60 Z M 21.88 25.08 L 35.98 10.98 L 33.02 8.02 L 18.92 22.12 Z M 34.50 4.60 A 4.90 4.90 0 1 0 34.50 14.40 A 4.90 4.90 0 1 0 34.50 4.60 Z"
-      />
-    </g>
+    <path
+      fill="currentColor"
+      d="M 18.6 17.5 A 1.5 1.5 0 0 0 16.3 18.8 V 27.2 A 1.5 1.5 0 0 0 18.6 28.5 L 25.9 24.3 A 1.5 1.5 0 0 0 25.9 21.7 L 18.6 17.5 Z"
+    />
+    <circle fill="currentColor" cx="33.2" cy="10.8" r="4.3" />
   </svg>
 {:else if name === "refresh"}
   <svg width={size} height={size} viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -295,5 +301,29 @@
       stroke-linecap="round"
       stroke-linejoin="round"
     />
+  </svg>
+{:else if name === "code"}
+  <svg width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M5.5 4.5 2 8l3.5 3.5M10.5 4.5 14 8l-3.5 3.5M9 3l-2 10" />
+  </svg>
+{:else if name === "terminal"}
+  <svg width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <rect x="2" y="2.8" width="12" height="10.4" rx="2" />
+    <path d="M4.8 6.4 6.8 8 4.8 9.6M8.2 9.8h2.8" />
+  </svg>
+{:else if name === "clock"}
+  <svg width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <circle cx="8" cy="8" r="5.8" />
+    <path d="M8 4.8V8l2.2 1.4" />
+  </svg>
+{:else if name === "link"}
+  <svg width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M6.7 9.3a3.2 3.2 0 0 0 4.5 0l1.6-1.6a3.2 3.2 0 0 0-4.5-4.5L7.4 4.1" />
+    <path d="M9.3 6.7a3.2 3.2 0 0 0-4.5 0L3.2 8.3a3.2 3.2 0 1 0 4.5 4.5l.9-.9" />
+  </svg>
+{:else if name === "mail"}
+  <svg width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <rect x="2" y="3.2" width="12" height="9.6" rx="1.8" />
+    <path d="M2.6 4.4 8 8.6l5.4-4.2" />
   </svg>
 {/if}

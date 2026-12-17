@@ -1,4 +1,0 @@
-#!/bin/sh
-
-input=$(cat)
-printf '%s\n' '{"status":"not_matched","summary":"示例脚本已运行","state":{"last_run":"ok"},"data":{}}'

@@ -19,8 +19,8 @@ import (
 )
 
 const (
-	githubRepoSlug = "lierth/event-monitor"
-	fallbackAppVer = "0.4.0"
+	githubRepoSlug = "lierth/taskpod"
+	fallbackAppVer = "1.0.0"
 )
 
 type githubRelease struct {
@@ -59,7 +59,7 @@ func currentAppBundlePath() (string, bool) {
 	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
 		exe = resolved
 	}
-	// Expected layout: /Applications/Event Monitor.app/Contents/MacOS/Event Monitor
+	// Expected layout: /Applications/TaskPod.app/Contents/MacOS/TaskPod
 	dir := exe
 	for i := 0; i < 4; i++ {
 		dir = filepath.Dir(dir)
@@ -74,7 +74,7 @@ func canWriteBundleParent(bundlePath string) bool {
 	if bundlePath == "" {
 		return false
 	}
-	probe, err := os.MkdirTemp(filepath.Dir(bundlePath), ".event-monitor-update-probe-")
+	probe, err := os.MkdirTemp(filepath.Dir(bundlePath), ".taskpod-update-probe-")
 	if err != nil {
 		return false
 	}
@@ -99,7 +99,7 @@ func compareSemver(a, b string) int {
 		return 0
 	}
 	if preA == "" {
-		return 1 // release > prerelease
+		return 1
 	}
 	if preB == "" {
 		return -1
@@ -177,7 +177,7 @@ func fetchLatestGitHubRelease(ctx context.Context, client *http.Client, apiBaseU
 		return githubRelease{}, err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "Event-Monitor-Updater")
+	req.Header.Set("User-Agent", "TaskPod-Updater")
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -190,7 +190,7 @@ func fetchLatestGitHubRelease(ctx context.Context, client *http.Client, apiBaseU
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return githubRelease{}, fmt.Errorf("GitHub API 返回 HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return githubRelease{}, fmt.Errorf("查询更新失败: HTTP %d %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 
 	var rel githubRelease
@@ -208,7 +208,7 @@ func fetchExpectedSHA256(ctx context.Context, client *http.Client, sumsURL, targ
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("User-Agent", "Event-Monitor-Updater")
+	req.Header.Set("User-Agent", "TaskPod-Updater")
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", err
@@ -245,7 +245,7 @@ func downloadFileWithSHA256(
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("User-Agent", "Event-Monitor-Updater")
+	req.Header.Set("User-Agent", "TaskPod-Updater")
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("下载更新包失败: %w", err)
@@ -306,13 +306,12 @@ func installAppBundleFromZip(zipPath, bundlePath string) error {
 		return errors.New("当前平台不支持自动替换安装")
 	}
 	parentDir := filepath.Dir(bundlePath)
-	stageDir, err := os.MkdirTemp(parentDir, ".event-monitor-update-")
+	stageDir, err := os.MkdirTemp(parentDir, ".taskpod-update-")
 	if err != nil {
 		return fmt.Errorf("无法在应用目录创建临时目录（请检查权限）: %w", err)
 	}
 	defer os.RemoveAll(stageDir)
 
-	// Use macOS ditto to preserve symlinks, executable bits, and resource forks.
 	if out, err := exec.Command("ditto", "-x", "-k", zipPath, stageDir).CombinedOutput(); err != nil {
 		return fmt.Errorf("解压更新包失败: %s", strings.TrimSpace(string(out)))
 	}
@@ -325,15 +324,13 @@ func installAppBundleFromZip(zipPath, bundlePath string) error {
 	if out, err := exec.Command("codesign", "--verify", "--deep", "--strict", newAppPath).CombinedOutput(); err != nil {
 		return fmt.Errorf("新版本签名校验失败: %s", strings.TrimSpace(string(out)))
 	}
-	// Strip quarantine attribute if present so macOS does not block relaunch.
 	_ = exec.Command("xattr", "-dr", "com.apple.quarantine", newAppPath).Run()
 
-	backupPath := filepath.Join(parentDir, ".event-monitor-backup-"+randomID()+".app")
+	backupPath := filepath.Join(parentDir, ".taskpod-backup-"+randomID()+".app")
 	if err := os.Rename(bundlePath, backupPath); err != nil {
 		return fmt.Errorf("备份当前应用失败: %w", err)
 	}
 	if err := os.Rename(newAppPath, bundlePath); err != nil {
-		// Roll back to previous working app bundle.
 		_ = os.Rename(backupPath, bundlePath)
 		return fmt.Errorf("替换应用失败: %w", err)
 	}
@@ -351,5 +348,5 @@ func findAppBundle(root string) (string, error) {
 			return filepath.Join(root, e.Name()), nil
 		}
 	}
-	return "", errors.New("更新包中未找到 .app 应用")
+	return "", errors.New("更新包中未找到 .app 应用目录")
 }

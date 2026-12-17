@@ -1,4 +1,4 @@
-module github.com/lierth/event-monitor
+module github.com/lierth/taskpod
 
 go 1.27.3
 

@@ -14,7 +14,7 @@ import (
 
 const settingsKeyApp = "app_settings"
 
-// Store wraps MyGo's SQLite database for events, state, runs, deliveries, and settings.
+// Store wraps MyGo's SQLite database for tasks, state, runs, deliveries, and settings.
 type Store struct {
 	db *sqlite.DB
 }
@@ -47,7 +47,7 @@ func (s *Store) migrate(ctx context.Context) error {
 	statements := []string{
 		`PRAGMA journal_mode = WAL`,
 		`PRAGMA foreign_keys = ON`,
-		`CREATE TABLE IF NOT EXISTS events (
+		`CREATE TABLE IF NOT EXISTS tasks (
 			id TEXT PRIMARY KEY,
 			name TEXT NOT NULL,
 			description TEXT NOT NULL DEFAULT '',
@@ -55,16 +55,24 @@ func (s *Store) migrate(ctx context.Context) error {
 			file_name TEXT NOT NULL,
 			package_dir TEXT NOT NULL,
 			script_path TEXT NOT NULL,
+			external_path INTEGER NOT NULL DEFAULT 0,
 			runtime TEXT NOT NULL,
+			interpreter TEXT NOT NULL DEFAULT '',
+			args_json TEXT NOT NULL DEFAULT '[]',
+			env_json TEXT NOT NULL DEFAULT '[]',
+			working_dir TEXT NOT NULL DEFAULT '',
+			output_mode TEXT NOT NULL DEFAULT 'auto',
 			status TEXT NOT NULL,
 			schedule_kind TEXT NOT NULL,
 			every_seconds INTEGER NOT NULL DEFAULT 300,
+			cron_expr TEXT NOT NULL DEFAULT '',
 			start_at TEXT NOT NULL DEFAULT '',
 			on_match TEXT NOT NULL DEFAULT 'stop',
 			on_error TEXT NOT NULL DEFAULT 'continue',
 			error_threshold INTEGER NOT NULL DEFAULT 3,
-			timeout_second INTEGER NOT NULL DEFAULT 30,
+			timeout_seconds INTEGER NOT NULL DEFAULT 60,
 			notify_channels TEXT NOT NULL DEFAULT '[]',
+			notify_events TEXT NOT NULL DEFAULT '["failure"]',
 			notify_policy TEXT NOT NULL DEFAULT 'first_match',
 			notify_cooldown_seconds INTEGER NOT NULL DEFAULT 0,
 			config_json TEXT NOT NULL DEFAULT '{}',
@@ -72,24 +80,26 @@ func (s *Store) migrate(ctx context.Context) error {
 			created_at TEXT NOT NULL,
 			archived_at TEXT NOT NULL DEFAULT ''
 		)`,
-		`CREATE TABLE IF NOT EXISTS event_state (
-			event_id TEXT PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
-			last_state_json TEXT NOT NULL DEFAULT '{}',
-			last_data_json TEXT NOT NULL DEFAULT '{}',
-			last_fingerprint TEXT NOT NULL DEFAULT '',
-			last_notified_fingerprint TEXT NOT NULL DEFAULT '',
-			last_notified_at TEXT NOT NULL DEFAULT '',
+		`CREATE TABLE IF NOT EXISTS task_state (
+			task_id TEXT PRIMARY KEY,
+			next_run_at TEXT NOT NULL DEFAULT '',
+			last_run_at TEXT NOT NULL DEFAULT '',
+			run_count INTEGER NOT NULL DEFAULT 0,
+			consecutive_errors INTEGER NOT NULL DEFAULT 0,
 			last_status TEXT NOT NULL DEFAULT '',
 			last_summary TEXT NOT NULL DEFAULT '',
+			last_fingerprint TEXT NOT NULL DEFAULT '',
+			last_output_hash TEXT NOT NULL DEFAULT '',
+			last_notified_fingerprint TEXT NOT NULL DEFAULT '',
+			last_notified_at TEXT NOT NULL DEFAULT '',
+			last_state_json TEXT NOT NULL DEFAULT '{}',
+			last_data_json TEXT NOT NULL DEFAULT '{}',
 			last_error TEXT NOT NULL DEFAULT '',
-			consecutive_errors INTEGER NOT NULL DEFAULT 0,
-			run_count INTEGER NOT NULL DEFAULT 0,
-			last_run_at TEXT NOT NULL DEFAULT '',
-			next_run_at TEXT NOT NULL DEFAULT ''
+			FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
 		)`,
 		`CREATE TABLE IF NOT EXISTS runs (
 			id TEXT PRIMARY KEY,
-			event_id TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+			task_id TEXT NOT NULL,
 			started_at TEXT NOT NULL,
 			finished_at TEXT NOT NULL,
 			status TEXT NOT NULL,
@@ -99,13 +109,14 @@ func (s *Store) migrate(ctx context.Context) error {
 			stdout_excerpt TEXT NOT NULL DEFAULT '',
 			stderr_excerpt TEXT NOT NULL DEFAULT '',
 			log_path TEXT NOT NULL DEFAULT '',
-			duration_ms INTEGER NOT NULL DEFAULT 0
+			duration_ms INTEGER NOT NULL DEFAULT 0,
+			FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
 		)`,
-		`CREATE INDEX IF NOT EXISTS idx_runs_event_started ON runs(event_id, started_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_runs_task_started ON runs(task_id, started_at DESC)`,
 		`CREATE TABLE IF NOT EXISTS deliveries (
 			id TEXT PRIMARY KEY,
 			run_id TEXT NOT NULL,
-			event_id TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+			task_id TEXT NOT NULL,
 			channel TEXT NOT NULL,
 			status TEXT NOT NULL,
 			attempts INTEGER NOT NULL DEFAULT 0,
@@ -114,203 +125,303 @@ func (s *Store) migrate(ctx context.Context) error {
 			last_error TEXT NOT NULL DEFAULT '',
 			payload_json TEXT NOT NULL DEFAULT '{}',
 			created_at TEXT NOT NULL,
-			updated_at TEXT NOT NULL
+			updated_at TEXT NOT NULL,
+			FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
 		)`,
-		`CREATE INDEX IF NOT EXISTS idx_deliveries_pending ON deliveries(status, next_attempt_at)`,
-		`CREATE INDEX IF NOT EXISTS idx_deliveries_event ON deliveries(event_id, created_at DESC)`,
-		`CREATE TABLE IF NOT EXISTS settings (
+		`CREATE INDEX IF NOT EXISTS idx_deliveries_status_next ON deliveries(status, next_attempt_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_deliveries_task_created ON deliveries(task_id, created_at DESC)`,
+		`CREATE TABLE IF NOT EXISTS app_settings (
 			key TEXT PRIMARY KEY,
 			value_json TEXT NOT NULL
 		)`,
 	}
 	for _, stmt := range statements {
 		if _, err := s.db.Execute(ctx, stmt); err != nil {
-			return fmt.Errorf("migrate sqlite: %w", err)
+			return fmt.Errorf("migrate %q: %w", stmt[:minInt(len(stmt), 40)], err)
 		}
 	}
 	return nil
 }
 
-func (s *Store) SaveEvent(ctx context.Context, e Event) error {
-	channelsJSON, _ := json.Marshal(normalizeChannels(e.NotifyChannels))
-	if e.ErrorThreshold <= 0 {
-		e.ErrorThreshold = 3
+func (s *Store) LoadSettings(ctx context.Context) (AppSettings, error) {
+	cfg := defaultAppSettings()
+	rows, err := s.db.Query(ctx, `SELECT value_json FROM app_settings WHERE key = ?`, settingsKeyApp)
+	if err != nil {
+		return cfg, err
 	}
-	if e.NotifyPolicy == "" {
-		e.NotifyPolicy = "first_match"
+	if len(rows.Values) == 0 {
+		return cfg, nil
 	}
-	if strings.TrimSpace(e.ConfigJSON) == "" {
-		e.ConfigJSON = "{}"
+	raw := asString(rows.Values[0][0])
+	if raw == "" {
+		return cfg, nil
 	}
-	if strings.TrimSpace(e.LastStateJSON) == "" {
-		e.LastStateJSON = "{}"
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		return defaultAppSettings(), nil
 	}
-	if strings.TrimSpace(e.LastDataJSON) == "" {
-		e.LastDataJSON = "{}"
+	defaults := defaultAppSettings()
+	if cfg.Theme == "" {
+		cfg.Theme = defaults.Theme
 	}
-	_, err := s.db.Transaction(ctx, []sqlite.Statement{
-		{
-			SQL: `INSERT INTO events (
-				id, name, description, version, file_name, package_dir, script_path, runtime, status,
-				schedule_kind, every_seconds, start_at, on_match, on_error, error_threshold,
-				timeout_second, notify_channels, notify_policy, notify_cooldown_seconds,
-				config_json, readme, created_at, archived_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT(id) DO UPDATE SET
-				name=excluded.name,
-				description=excluded.description,
-				version=excluded.version,
-				file_name=excluded.file_name,
-				package_dir=excluded.package_dir,
-				script_path=excluded.script_path,
-				runtime=excluded.runtime,
-				status=excluded.status,
-				schedule_kind=excluded.schedule_kind,
-				every_seconds=excluded.every_seconds,
-				start_at=excluded.start_at,
-				on_match=excluded.on_match,
-				on_error=excluded.on_error,
-				error_threshold=excluded.error_threshold,
-				timeout_second=excluded.timeout_second,
-				notify_channels=excluded.notify_channels,
-				notify_policy=excluded.notify_policy,
-				notify_cooldown_seconds=excluded.notify_cooldown_seconds,
-				config_json=excluded.config_json,
-				readme=excluded.readme,
-				archived_at=excluded.archived_at`,
-			Args: []any{
-				e.ID, e.Name, e.Description, e.Version, e.FileName, e.PackageDir, e.ScriptPath, e.Runtime, e.Status,
-				e.Schedule.Kind, e.Schedule.EverySeconds, e.Schedule.StartAt, e.OnMatch, e.OnError, int64(e.ErrorThreshold),
-				e.TimeoutSecond, string(channelsJSON), e.NotifyPolicy, e.NotifyCooldownSeconds,
-				e.ConfigJSON, e.Readme, formatTime(e.CreatedAt), formatTime(e.ArchivedAt),
-			},
-		},
-		{
-			SQL: `INSERT INTO event_state (
-				event_id, last_state_json, last_data_json, last_fingerprint,
-				last_notified_fingerprint, last_notified_at, last_status, last_summary,
-				last_error, consecutive_errors, run_count, last_run_at, next_run_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT(event_id) DO UPDATE SET
-				last_state_json=excluded.last_state_json,
-				last_data_json=excluded.last_data_json,
-				last_fingerprint=excluded.last_fingerprint,
-				last_notified_fingerprint=excluded.last_notified_fingerprint,
-				last_notified_at=excluded.last_notified_at,
-				last_status=excluded.last_status,
-				last_summary=excluded.last_summary,
-				last_error=excluded.last_error,
-				consecutive_errors=excluded.consecutive_errors,
-				run_count=excluded.run_count,
-				last_run_at=excluded.last_run_at,
-				next_run_at=excluded.next_run_at`,
-			Args: []any{
-				e.ID, e.LastStateJSON, e.LastDataJSON, e.LastFingerprint,
-				e.LastNotifiedFingerprint, formatTime(e.LastNotifiedAt), e.LastStatus, e.LastSummary,
-				e.LastError, int64(e.ConsecutiveErrors), int64(e.RunCount), formatTime(e.LastRunAt), formatTime(e.NextRunAt),
-			},
-		},
-	})
+	if cfg.ProxyMode == "" {
+		cfg.ProxyMode = defaults.ProxyMode
+	}
+	if cfg.DefaultShell == "" {
+		cfg.DefaultShell = defaults.DefaultShell
+	}
+	if cfg.DefaultTimeoutSec <= 0 {
+		cfg.DefaultTimeoutSec = defaults.DefaultTimeoutSec
+	}
+	if cfg.DefaultMaxRetries <= 0 {
+		cfg.DefaultMaxRetries = defaults.DefaultMaxRetries
+	}
+	if cfg.MaxConcurrency <= 0 {
+		cfg.MaxConcurrency = defaults.MaxConcurrency
+	}
+	if cfg.TelegramTemplate == "" {
+		cfg.TelegramTemplate = defaults.TelegramTemplate
+	}
+	if cfg.BarkServerURL == "" {
+		cfg.BarkServerURL = defaults.BarkServerURL
+	}
+	if cfg.BarkLevel == "" {
+		cfg.BarkLevel = defaults.BarkLevel
+	}
+	if cfg.BarkGroup == "" {
+		cfg.BarkGroup = defaults.BarkGroup
+	}
+	if cfg.EmailSMTPPort <= 0 {
+		cfg.EmailSMTPPort = defaults.EmailSMTPPort
+	}
+	if cfg.EmailTLSMode == "" {
+		cfg.EmailTLSMode = defaults.EmailTLSMode
+	}
+	return cfg, nil
+}
+
+func (s *Store) SaveSettings(ctx context.Context, cfg AppSettings) error {
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Execute(ctx, `
+		INSERT INTO app_settings (key, value_json) VALUES (?, ?)
+		ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json
+	`, settingsKeyApp, string(raw))
 	return err
 }
 
-func (s *Store) LoadEvents(ctx context.Context) ([]Event, error) {
+func (s *Store) SaveTask(ctx context.Context, t Task) error {
+	argsJSON, _ := json.Marshal(cleanArgs(t.Args))
+	envJSON, _ := json.Marshal(cleanEnvVars(t.Env))
+	channelsJSON, _ := json.Marshal(t.NotifyChannels)
+	eventsJSON, _ := json.Marshal(t.NotifyEvents)
+	extFlag := int64(0)
+	if t.ExternalPath {
+		extFlag = 1
+	}
+
+	_, err := s.db.Execute(ctx, `
+		INSERT INTO tasks (
+			id, name, description, version, file_name, package_dir, script_path, external_path,
+			runtime, interpreter, args_json, env_json, working_dir, output_mode, status,
+			schedule_kind, every_seconds, cron_expr, start_at, on_match, on_error, error_threshold,
+			timeout_seconds, notify_channels, notify_events, notify_policy, notify_cooldown_seconds,
+			config_json, readme, created_at, archived_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			name = excluded.name,
+			description = excluded.description,
+			version = excluded.version,
+			file_name = excluded.file_name,
+			package_dir = excluded.package_dir,
+			script_path = excluded.script_path,
+			external_path = excluded.external_path,
+			runtime = excluded.runtime,
+			interpreter = excluded.interpreter,
+			args_json = excluded.args_json,
+			env_json = excluded.env_json,
+			working_dir = excluded.working_dir,
+			output_mode = excluded.output_mode,
+			status = excluded.status,
+			schedule_kind = excluded.schedule_kind,
+			every_seconds = excluded.every_seconds,
+			cron_expr = excluded.cron_expr,
+			start_at = excluded.start_at,
+			on_match = excluded.on_match,
+			on_error = excluded.on_error,
+			error_threshold = excluded.error_threshold,
+			timeout_seconds = excluded.timeout_seconds,
+			notify_channels = excluded.notify_channels,
+			notify_events = excluded.notify_events,
+			notify_policy = excluded.notify_policy,
+			notify_cooldown_seconds = excluded.notify_cooldown_seconds,
+			config_json = excluded.config_json,
+			readme = excluded.readme,
+			archived_at = excluded.archived_at
+	`,
+		t.ID, t.Name, t.Description, t.Version, t.FileName, t.PackageDir, t.ScriptPath, extFlag,
+		t.Runtime, t.Interpreter, string(argsJSON), string(envJSON), t.WorkingDir, t.OutputMode, t.Status,
+		t.Schedule.Kind, t.Schedule.EverySeconds, t.Schedule.CronExpr, t.Schedule.StartAt, t.OnMatch, t.OnError, int64(t.ErrorThreshold),
+		t.TimeoutSecond, string(channelsJSON), string(eventsJSON), t.NotifyPolicy, t.NotifyCooldownSeconds,
+		t.ConfigJSON, t.Readme, formatTime(t.CreatedAt), formatTime(t.ArchivedAt),
+	)
+	if err != nil {
+		return err
+	}
+	return s.SaveTaskState(ctx, t)
+}
+
+func (s *Store) SaveTaskState(ctx context.Context, t Task) error {
+	_, err := s.db.Execute(ctx, `
+		INSERT INTO task_state (
+			task_id, next_run_at, last_run_at, run_count, consecutive_errors,
+			last_status, last_summary, last_fingerprint, last_output_hash,
+			last_notified_fingerprint, last_notified_at, last_state_json, last_data_json, last_error
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(task_id) DO UPDATE SET
+			next_run_at = excluded.next_run_at,
+			last_run_at = excluded.last_run_at,
+			run_count = excluded.run_count,
+			consecutive_errors = excluded.consecutive_errors,
+			last_status = excluded.last_status,
+			last_summary = excluded.last_summary,
+			last_fingerprint = excluded.last_fingerprint,
+			last_output_hash = excluded.last_output_hash,
+			last_notified_fingerprint = excluded.last_notified_fingerprint,
+			last_notified_at = excluded.last_notified_at,
+			last_state_json = excluded.last_state_json,
+			last_data_json = excluded.last_data_json,
+			last_error = excluded.last_error
+	`,
+		t.ID, formatTime(t.NextRunAt), formatTime(t.LastRunAt), int64(t.RunCount), int64(t.ConsecutiveErrors),
+		t.LastStatus, t.LastSummary, t.LastFingerprint, t.LastOutputHash,
+		t.LastNotifiedFingerprint, formatTime(t.LastNotifiedAt), t.LastStateJSON, t.LastDataJSON, t.LastError,
+	)
+	return err
+}
+
+func (s *Store) ListTasks(ctx context.Context) ([]Task, error) {
 	rows, err := s.db.Query(ctx, `
 		SELECT
-			e.id, e.name, e.description, e.version, e.file_name, e.package_dir, e.script_path, e.runtime, e.status,
-			e.schedule_kind, e.every_seconds, e.start_at, e.on_match, e.on_error, e.error_threshold,
-			e.timeout_second, e.notify_channels, e.notify_policy, e.notify_cooldown_seconds,
-			e.config_json, e.readme, e.created_at, e.archived_at,
-			COALESCE(st.last_state_json, '{}'), COALESCE(st.last_data_json, '{}'),
-			COALESCE(st.last_fingerprint, ''), COALESCE(st.last_notified_fingerprint, ''),
-			COALESCE(st.last_notified_at, ''), COALESCE(st.last_status, ''), COALESCE(st.last_summary, ''),
-			COALESCE(st.last_error, ''), COALESCE(st.consecutive_errors, 0), COALESCE(st.run_count, 0),
-			COALESCE(st.last_run_at, ''), COALESCE(st.next_run_at, '')
-		FROM events e
-		LEFT JOIN event_state st ON st.event_id = e.id
-		ORDER BY e.created_at DESC`)
+			t.id, t.name, t.description, t.version, t.file_name, t.package_dir, t.script_path, t.external_path,
+			t.runtime, t.interpreter, t.args_json, t.env_json, t.working_dir, t.output_mode, t.status,
+			t.schedule_kind, t.every_seconds, t.cron_expr, t.start_at, t.on_match, t.on_error, t.error_threshold,
+			t.timeout_seconds, t.notify_channels, t.notify_events, t.notify_policy, t.notify_cooldown_seconds,
+			t.config_json, t.readme, t.created_at, t.archived_at,
+			COALESCE(st.next_run_at, ''), COALESCE(st.last_run_at, ''), COALESCE(st.run_count, 0),
+			COALESCE(st.consecutive_errors, 0), COALESCE(st.last_status, ''), COALESCE(st.last_summary, ''),
+			COALESCE(st.last_fingerprint, ''), COALESCE(st.last_output_hash, ''),
+			COALESCE(st.last_notified_fingerprint, ''), COALESCE(st.last_notified_at, ''),
+			COALESCE(st.last_state_json, '{}'), COALESCE(st.last_data_json, '{}'), COALESCE(st.last_error, '')
+		FROM tasks t
+		LEFT JOIN task_state st ON st.task_id = t.id
+		ORDER BY t.created_at DESC
+	`)
 	if err != nil {
 		return nil, err
 	}
-	events := make([]Event, 0, len(rows.Values))
+	tasks := make([]Task, 0, len(rows.Values))
 	for _, r := range rows.Values {
+		var args []string
+		_ = json.Unmarshal([]byte(asString(r[10])), &args)
+		if args == nil {
+			args = []string{}
+		}
+		var envVars []EnvVar
+		_ = json.Unmarshal([]byte(asString(r[11])), &envVars)
+		if envVars == nil {
+			envVars = []EnvVar{}
+		}
 		var channels []string
-		_ = json.Unmarshal([]byte(asString(r[16])), &channels)
+		_ = json.Unmarshal([]byte(asString(r[23])), &channels)
 		if channels == nil {
 			channels = []string{}
 		}
-		e := Event{
-			ID:                      asString(r[0]),
-			Name:                    asString(r[1]),
-			Description:             asString(r[2]),
-			Version:                 asString(r[3]),
-			FileName:                asString(r[4]),
-			PackageDir:              asString(r[5]),
-			ScriptPath:              asString(r[6]),
-			Runtime:                 asString(r[7]),
-			Status:                  asString(r[8]),
-			Schedule:                Schedule{Kind: asString(r[9]), EverySeconds: asInt64(r[10]), StartAt: asString(r[11])},
-			OnMatch:                 asString(r[12]),
-			OnError:                 asString(r[13]),
-			ErrorThreshold:          int(asInt64(r[14])),
-			TimeoutSecond:           asInt64(r[15]),
+		var notifyEvents []string
+		_ = json.Unmarshal([]byte(asString(r[24])), &notifyEvents)
+		if notifyEvents == nil {
+			notifyEvents = []string{}
+		}
+		tasks = append(tasks, Task{
+			ID:           asString(r[0]),
+			Name:         asString(r[1]),
+			Description:  asString(r[2]),
+			Version:      asString(r[3]),
+			FileName:     asString(r[4]),
+			PackageDir:   asString(r[5]),
+			ScriptPath:   asString(r[6]),
+			ExternalPath: asInt64(r[7]) != 0,
+			Runtime:      normalizeRuntime(asString(r[8])),
+			Interpreter:  asString(r[9]),
+			Args:         args,
+			Env:          envVars,
+			WorkingDir:   asString(r[12]),
+			OutputMode:   normalizeOutputMode(asString(r[13])),
+			Status:       asString(r[14]),
+			Schedule: Schedule{
+				Kind:         asString(r[15]),
+				EverySeconds: asInt64(r[16]),
+				CronExpr:     asString(r[17]),
+				StartAt:      asString(r[18]),
+			},
+			OnMatch:                 asString(r[19]),
+			OnError:                 asString(r[20]),
+			ErrorThreshold:          int(asInt64(r[21])),
+			TimeoutSecond:           asInt64(r[22]),
 			NotifyChannels:          channels,
-			NotifyPolicy:            asString(r[17]),
-			NotifyCooldownSeconds:   asInt64(r[18]),
-			ConfigJSON:              asString(r[19]),
-			Readme:                  asString(r[20]),
-			CreatedAt:               parseTime(asString(r[21])),
-			ArchivedAt:              parseTime(asString(r[22])),
-			LastStateJSON:           asString(r[23]),
-			LastDataJSON:            asString(r[24]),
-			LastFingerprint:         asString(r[25]),
-			LastNotifiedFingerprint: asString(r[26]),
-			LastNotifiedAt:          parseTime(asString(r[27])),
-			LastStatus:              asString(r[28]),
-			LastSummary:             asString(r[29]),
-			LastError:               asString(r[30]),
-			ConsecutiveErrors:       int(asInt64(r[31])),
-			RunCount:                int(asInt64(r[32])),
-			LastRunAt:               parseTime(asString(r[33])),
-			NextRunAt:               parseTime(asString(r[34])),
-		}
-		if e.ErrorThreshold <= 0 {
-			e.ErrorThreshold = 3
-		}
-		if e.NotifyPolicy == "" {
-			e.NotifyPolicy = "first_match"
-		}
-		events = append(events, e)
+			NotifyEvents:            notifyEvents,
+			NotifyPolicy:            asString(r[25]),
+			NotifyCooldownSeconds:   asInt64(r[26]),
+			ConfigJSON:              asString(r[27]),
+			Readme:                  asString(r[28]),
+			CreatedAt:               parseTime(asString(r[29])),
+			ArchivedAt:              parseTime(asString(r[30])),
+			NextRunAt:               parseTime(asString(r[31])),
+			LastRunAt:               parseTime(asString(r[32])),
+			RunCount:                int(asInt64(r[33])),
+			ConsecutiveErrors:       int(asInt64(r[34])),
+			LastStatus:              asString(r[35]),
+			LastSummary:             asString(r[36]),
+			LastFingerprint:         asString(r[37]),
+			LastOutputHash:          asString(r[38]),
+			LastNotifiedFingerprint: asString(r[39]),
+			LastNotifiedAt:          parseTime(asString(r[40])),
+			LastStateJSON:           asString(r[41]),
+			LastDataJSON:            asString(r[42]),
+			LastError:               asString(r[43]),
+		})
 	}
-	return events, nil
+	return tasks, nil
 }
 
-func (s *Store) DeleteEvent(ctx context.Context, id string) error {
-	_, err := s.db.Execute(ctx, `DELETE FROM events WHERE id = ?`, id)
+func (s *Store) DeleteTask(ctx context.Context, id string) error {
+	_, err := s.db.Execute(ctx, `DELETE FROM tasks WHERE id = ?`, id)
 	return err
 }
 
 func (s *Store) InsertRun(ctx context.Context, run RunRecord) error {
 	_, err := s.db.Execute(ctx, `
 		INSERT INTO runs (
-			id, event_id, started_at, finished_at, status, exit_code,
+			id, task_id, started_at, finished_at, status, exit_code,
 			summary, error, stdout_excerpt, stderr_excerpt, log_path, duration_ms
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		run.ID, run.EventID, formatTime(run.StartedAt), formatTime(run.FinishedAt), run.Status, int64(run.ExitCode),
-		run.Summary, run.Error, run.StdoutExcerpt, run.StderrExcerpt, run.LogPath, run.DurationMs,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`,
+		run.ID, run.TaskID, formatTime(run.StartedAt), formatTime(run.FinishedAt),
+		run.Status, int64(run.ExitCode), run.Summary, run.Error,
+		run.StdoutExcerpt, run.StderrExcerpt, run.LogPath, run.DurationMs,
 	)
 	if err != nil {
 		return err
 	}
-	// Trim very old run history per event to keep DB compact (retain latest 200 per event).
 	_, _ = s.db.Execute(ctx, `
-		DELETE FROM runs WHERE event_id = ? AND id NOT IN (
-			SELECT id FROM runs WHERE event_id = ? ORDER BY started_at DESC LIMIT 200
-		)`, run.EventID, run.EventID)
+		DELETE FROM runs WHERE task_id = ? AND id NOT IN (
+			SELECT id FROM runs WHERE task_id = ? ORDER BY started_at DESC LIMIT 200
+		)`, run.TaskID, run.TaskID)
 	return nil
 }
 
-func (s *Store) ListRuns(ctx context.Context, eventID string, limit int) ([]RunRecord, error) {
+func (s *Store) ListRuns(ctx context.Context, taskID string, limit int) ([]RunRecord, error) {
 	if limit <= 0 {
 		limit = 50
 	}
@@ -318,14 +429,14 @@ func (s *Store) ListRuns(ctx context.Context, eventID string, limit int) ([]RunR
 		rows sqlite.Rows
 		err  error
 	)
-	if eventID != "" {
+	if taskID != "" {
 		rows, err = s.db.Query(ctx, `
-			SELECT id, event_id, started_at, finished_at, status, exit_code,
+			SELECT id, task_id, started_at, finished_at, status, exit_code,
 			       summary, error, stdout_excerpt, stderr_excerpt, log_path, duration_ms
-			FROM runs WHERE event_id = ? ORDER BY started_at DESC LIMIT ?`, eventID, int64(limit))
+			FROM runs WHERE task_id = ? ORDER BY started_at DESC LIMIT ?`, taskID, int64(limit))
 	} else {
 		rows, err = s.db.Query(ctx, `
-			SELECT id, event_id, started_at, finished_at, status, exit_code,
+			SELECT id, task_id, started_at, finished_at, status, exit_code,
 			       summary, error, stdout_excerpt, stderr_excerpt, log_path, duration_ms
 			FROM runs ORDER BY started_at DESC LIMIT ?`, int64(limit))
 	}
@@ -336,7 +447,7 @@ func (s *Store) ListRuns(ctx context.Context, eventID string, limit int) ([]RunR
 	for _, r := range rows.Values {
 		result = append(result, RunRecord{
 			ID:            asString(r[0]),
-			EventID:       asString(r[1]),
+			TaskID:        asString(r[1]),
 			StartedAt:     parseTime(asString(r[2])),
 			FinishedAt:    parseTime(asString(r[3])),
 			Status:        asString(r[4]),
@@ -354,7 +465,7 @@ func (s *Store) ListRuns(ctx context.Context, eventID string, limit int) ([]RunR
 
 func (s *Store) GetRun(ctx context.Context, runID string) (RunRecord, bool, error) {
 	rows, err := s.db.Query(ctx, `
-		SELECT id, event_id, started_at, finished_at, status, exit_code,
+		SELECT id, task_id, started_at, finished_at, status, exit_code,
 		       summary, error, stdout_excerpt, stderr_excerpt, log_path, duration_ms
 		FROM runs WHERE id = ? LIMIT 1`, runID)
 	if err != nil {
@@ -366,7 +477,7 @@ func (s *Store) GetRun(ctx context.Context, runID string) (RunRecord, bool, erro
 	r := rows.Values[0]
 	return RunRecord{
 		ID:            asString(r[0]),
-		EventID:       asString(r[1]),
+		TaskID:        asString(r[1]),
 		StartedAt:     parseTime(asString(r[2])),
 		FinishedAt:    parseTime(asString(r[3])),
 		Status:        asString(r[4]),
@@ -383,39 +494,24 @@ func (s *Store) GetRun(ctx context.Context, runID string) (RunRecord, bool, erro
 func (s *Store) SaveDelivery(ctx context.Context, d DeliveryRecord) error {
 	_, err := s.db.Execute(ctx, `
 		INSERT INTO deliveries (
-			id, run_id, event_id, channel, status, attempts, max_attempts,
+			id, run_id, task_id, channel, status, attempts, max_attempts,
 			next_attempt_at, last_error, payload_json, created_at, updated_at
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
-			status=excluded.status,
-			attempts=excluded.attempts,
-			max_attempts=excluded.max_attempts,
-			next_attempt_at=excluded.next_attempt_at,
-			last_error=excluded.last_error,
-			payload_json=excluded.payload_json,
-			updated_at=excluded.updated_at`,
-		d.ID, d.RunID, d.EventID, d.Channel, d.Status, int64(d.Attempts), int64(d.MaxAttempts),
+			status = excluded.status,
+			attempts = excluded.attempts,
+			max_attempts = excluded.max_attempts,
+			next_attempt_at = excluded.next_attempt_at,
+			last_error = excluded.last_error,
+			updated_at = excluded.updated_at
+	`,
+		d.ID, d.RunID, d.TaskID, d.Channel, d.Status, int64(d.Attempts), int64(d.MaxAttempts),
 		formatTime(d.NextAttemptAt), d.LastError, d.PayloadJSON, formatTime(d.CreatedAt), formatTime(d.UpdatedAt),
 	)
 	return err
 }
 
-func (s *Store) GetDelivery(ctx context.Context, deliveryID string) (DeliveryRecord, bool, error) {
-	rows, err := s.db.Query(ctx, `
-		SELECT id, run_id, event_id, channel, status, attempts, max_attempts,
-		       next_attempt_at, last_error, payload_json, created_at, updated_at
-		FROM deliveries WHERE id = ? LIMIT 1`, deliveryID)
-	if err != nil {
-		return DeliveryRecord{}, false, err
-	}
-	list := scanDeliveries(rows)
-	if len(list) == 0 {
-		return DeliveryRecord{}, false, nil
-	}
-	return list[0], true, nil
-}
-
-func (s *Store) ListDeliveries(ctx context.Context, eventID string, limit int) ([]DeliveryRecord, error) {
+func (s *Store) ListDeliveries(ctx context.Context, taskID string, limit int) ([]DeliveryRecord, error) {
 	if limit <= 0 {
 		limit = 50
 	}
@@ -423,14 +519,14 @@ func (s *Store) ListDeliveries(ctx context.Context, eventID string, limit int) (
 		rows sqlite.Rows
 		err  error
 	)
-	if eventID != "" {
+	if taskID != "" {
 		rows, err = s.db.Query(ctx, `
-			SELECT id, run_id, event_id, channel, status, attempts, max_attempts,
+			SELECT id, run_id, task_id, channel, status, attempts, max_attempts,
 			       next_attempt_at, last_error, payload_json, created_at, updated_at
-			FROM deliveries WHERE event_id = ? ORDER BY created_at DESC LIMIT ?`, eventID, int64(limit))
+			FROM deliveries WHERE task_id = ? ORDER BY created_at DESC LIMIT ?`, taskID, int64(limit))
 	} else {
 		rows, err = s.db.Query(ctx, `
-			SELECT id, run_id, event_id, channel, status, attempts, max_attempts,
+			SELECT id, run_id, task_id, channel, status, attempts, max_attempts,
 			       next_attempt_at, last_error, payload_json, created_at, updated_at
 			FROM deliveries ORDER BY created_at DESC LIMIT ?`, int64(limit))
 	}
@@ -442,7 +538,7 @@ func (s *Store) ListDeliveries(ctx context.Context, eventID string, limit int) (
 
 func (s *Store) ListDueDeliveries(ctx context.Context, now time.Time) ([]DeliveryRecord, error) {
 	rows, err := s.db.Query(ctx, `
-		SELECT id, run_id, event_id, channel, status, attempts, max_attempts,
+		SELECT id, run_id, task_id, channel, status, attempts, max_attempts,
 		       next_attempt_at, last_error, payload_json, created_at, updated_at
 		FROM deliveries
 		WHERE status = 'pending' AND (next_attempt_at = '' OR next_attempt_at <= ?)
@@ -453,13 +549,28 @@ func (s *Store) ListDueDeliveries(ctx context.Context, now time.Time) ([]Deliver
 	return scanDeliveries(rows), nil
 }
 
+func (s *Store) GetDelivery(ctx context.Context, id string) (DeliveryRecord, bool, error) {
+	rows, err := s.db.Query(ctx, `
+		SELECT id, run_id, task_id, channel, status, attempts, max_attempts,
+		       next_attempt_at, last_error, payload_json, created_at, updated_at
+		FROM deliveries WHERE id = ?`, id)
+	if err != nil {
+		return DeliveryRecord{}, false, err
+	}
+	list := scanDeliveries(rows)
+	if len(list) == 0 {
+		return DeliveryRecord{}, false, nil
+	}
+	return list[0], true, nil
+}
+
 func scanDeliveries(rows sqlite.Rows) []DeliveryRecord {
-	result := make([]DeliveryRecord, 0, len(rows.Values))
+	out := make([]DeliveryRecord, 0, len(rows.Values))
 	for _, r := range rows.Values {
-		result = append(result, DeliveryRecord{
+		out = append(out, DeliveryRecord{
 			ID:            asString(r[0]),
 			RunID:         asString(r[1]),
-			EventID:       asString(r[2]),
+			TaskID:        asString(r[2]),
 			Channel:       asString(r[3]),
 			Status:        asString(r[4]),
 			Attempts:      int(asInt64(r[5])),
@@ -470,124 +581,6 @@ func scanDeliveries(rows sqlite.Rows) []DeliveryRecord {
 			CreatedAt:     parseTime(asString(r[10])),
 			UpdatedAt:     parseTime(asString(r[11])),
 		})
-	}
-	return result
-}
-
-func (s *Store) GetSetting(ctx context.Context, key string) (string, bool, error) {
-	rows, err := s.db.Query(ctx, `SELECT value_json FROM settings WHERE key = ?`, key)
-	if err != nil {
-		return "", false, err
-	}
-	if len(rows.Values) == 0 {
-		return "", false, nil
-	}
-	return asString(rows.Values[0][0]), true, nil
-}
-
-func (s *Store) SetSetting(ctx context.Context, key, value string) error {
-	_, err := s.db.Execute(ctx, `
-		INSERT INTO settings (key, value_json) VALUES (?, ?)
-		ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json`,
-		key, value,
-	)
-	return err
-}
-
-func (s *Store) DeleteSetting(ctx context.Context, key string) error {
-	_, err := s.db.Execute(ctx, `DELETE FROM settings WHERE key = ?`, key)
-	return err
-}
-
-func (s *Store) LoadAppSettings(ctx context.Context) AppSettings {
-	cfg := defaultAppSettings()
-	raw, ok, err := s.GetSetting(ctx, settingsKeyApp)
-	if err != nil || !ok || strings.TrimSpace(raw) == "" {
-		return cfg
-	}
-	_ = json.Unmarshal([]byte(raw), &cfg)
-	if cfg.Theme == "" {
-		cfg.Theme = "system"
-	}
-	if cfg.ProxyMode == "" {
-		cfg.ProxyMode = "system"
-	}
-	if cfg.DefaultTimeoutSec <= 0 {
-		cfg.DefaultTimeoutSec = 30
-	}
-	if cfg.DefaultMaxRetries <= 0 {
-		cfg.DefaultMaxRetries = 3
-	}
-	if cfg.MaxConcurrency <= 0 {
-		cfg.MaxConcurrency = 4
-	}
-	if cfg.BarkServerURL == "" {
-		cfg.BarkServerURL = "https://api.day.app"
-	}
-	if cfg.TelegramTemplate == "" {
-		cfg.TelegramTemplate = defaultAppSettings().TelegramTemplate
-	}
-	return cfg
-}
-
-func (s *Store) SaveAppSettings(ctx context.Context, cfg AppSettings) error {
-	b, err := json.Marshal(cfg)
-	if err != nil {
-		return err
-	}
-	return s.SetSetting(ctx, settingsKeyApp, string(b))
-}
-
-// migrateLegacyJSON imports an old events.json file if the SQLite database has no events yet.
-func (s *Store) migrateLegacyJSON(ctx context.Context, jsonPath string) {
-	events, err := s.LoadEvents(ctx)
-	if err != nil || len(events) > 0 {
-		return
-	}
-	b, err := os.ReadFile(jsonPath)
-	if err != nil {
-		return
-	}
-	var legacy struct {
-		Events []Event     `json:"events"`
-		Runs   []RunRecord `json:"runs"`
-	}
-	if json.Unmarshal(b, &legacy) != nil {
-		return
-	}
-	for _, e := range legacy.Events {
-		if e.PackageDir == "" && e.ScriptPath != "" {
-			e.PackageDir = filepath.Dir(e.ScriptPath)
-		}
-		if e.ErrorThreshold <= 0 {
-			e.ErrorThreshold = 3
-		}
-		if e.NotifyPolicy == "" {
-			e.NotifyPolicy = "first_match"
-		}
-		if e.NotifyChannels == nil {
-			e.NotifyChannels = []string{}
-		}
-		if e.ConfigJSON == "" {
-			e.ConfigJSON = "{}"
-		}
-		_ = s.SaveEvent(ctx, e)
-	}
-	for _, r := range legacy.Runs {
-		_ = s.InsertRun(ctx, r)
-	}
-	_ = os.Rename(jsonPath, jsonPath+".migrated")
-}
-
-func normalizeChannels(channels []string) []string {
-	seen := map[string]bool{}
-	out := make([]string, 0, len(channels))
-	for _, ch := range channels {
-		ch = strings.ToLower(strings.TrimSpace(ch))
-		if (ch == "telegram" || ch == "bark") && !seen[ch] {
-			seen[ch] = true
-			out = append(out, ch)
-		}
 	}
 	return out
 }
@@ -614,24 +607,36 @@ func parseTime(s string) time.Time {
 }
 
 func asString(v any) string {
-	if v == nil {
+	switch x := v.(type) {
+	case nil:
 		return ""
+	case string:
+		return x
+	case []byte:
+		return string(x)
+	default:
+		return fmt.Sprint(x)
 	}
-	if s, ok := v.(string); ok {
-		return s
-	}
-	return fmt.Sprint(v)
 }
 
 func asInt64(v any) int64 {
-	switch n := v.(type) {
+	switch x := v.(type) {
+	case nil:
+		return 0
 	case int64:
-		return n
+		return x
 	case int:
-		return int64(n)
+		return int64(x)
 	case float64:
-		return int64(n)
+		return int64(x)
 	default:
 		return 0
 	}
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }
