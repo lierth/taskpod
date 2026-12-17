@@ -10,6 +10,7 @@
     "build:app": "env -u GOROOT mygo build -skip-dmg",
     "package": "./scripts/package.sh",
     "package:universal": "./scripts/package.sh --platform darwin/universal",
+    "release": "./scripts/release.sh",
     "pack:task": "./scripts/pack-task.sh",
     "generate": "env -u GOROOT mygo generate",
     "test:go": "env -u GOROOT go test -race -v ./...",

@@ -35,9 +35,24 @@ Whenever exported Go methods or structs on `TaskService` change, regenerate `src
 bun run generate
 ```
 
-## Release Workflow
+## Local Release (Recommended)
 
-Pushing a version tag `vX.Y.Z` triggers `.github/workflows/release.yml`, which builds `arm64` and `amd64` packages on `macos-15` and publishes a GitHub Release with `SHA256SUMS.txt`.
+Because GitHub Actions hosted macOS runners frequently queue, use [scripts/release.sh](../scripts/release.sh) to build both `arm64` and `amd64` packages locally in ~10 seconds and publish directly to GitHub Releases:
+
+```bash
+# One-time setup: store a Fine-Grained PAT (Contents: Read & Write on lierth/taskpod) in macOS Keychain
+security add-generic-password -U -s taskpod-github-release -a lierth -w "<YOUR_PAT>"
+
+# Build arm64 + amd64 (.dmg, .zip, SHA256SUMS.txt) and publish v1.0.0
+./scripts/release.sh 1.0.0
+
+# Build locally without uploading
+./scripts/release.sh --build-only 1.0.0
+```
+
+## CI Fallback Workflow
+
+`.github/workflows/release.yml` is kept as a manual `workflow_dispatch` fallback on `macos-latest` (20-minute timeout) and no longer triggers automatically on tag pushes.
 
 ## Packaging Task Zip Bundles
 

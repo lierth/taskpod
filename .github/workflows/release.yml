@@ -1,13 +1,10 @@
-name: Release
+name: Release (Manual CI Fallback)
 
 on:
-  push:
-    tags:
-      - "v*.*.*"
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version without leading v (e.g. 0.2.0)"
+        description: "Release version without leading v (e.g. 1.0.0)"
         required: false
         type: string
 
@@ -17,7 +14,8 @@ permissions:
 jobs:
   release-macos:
     name: Build & Release macOS
-    runs-on: macos-15
+    runs-on: macos-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -38,17 +36,13 @@ jobs:
         id: meta
         shell: bash
         run: |
-          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            RAW_TAG="${GITHUB_REF_NAME}"
-            VERSION="${RAW_TAG#v}"
-          elif [[ -n "${{ inputs.version }}" ]]; then
+          if [[ -n "${{ inputs.version }}" ]]; then
             VERSION="${{ inputs.version }}"
             VERSION="${VERSION#v}"
-            RAW_TAG="v${VERSION}"
           else
             VERSION="$(sed -nE 's/^[[:space:]]*version:[[:space:]]*"([^"]+)".*/\1/p' mygo.config.ts | head -n 1)"
-            RAW_TAG="v${VERSION}"
           fi
+          RAW_TAG="v${VERSION}"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "tag=${RAW_TAG}" >> "$GITHUB_OUTPUT"
           if [[ "${RAW_TAG}" == *-* ]]; then
@@ -73,7 +67,6 @@ jobs:
             build/SHA256SUMS.txt
 
       - name: Publish GitHub Release
-        if: github.ref_type == 'tag'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
