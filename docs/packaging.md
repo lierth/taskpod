@@ -50,10 +50,6 @@ security add-generic-password -U -s taskpod-github-release -a lierth -w "<YOUR_P
 ./scripts/release.sh --build-only 1.0.0
 ```
 
-## CI Fallback Workflow
-
-`.github/workflows/release.yml` is kept as a manual `workflow_dispatch` fallback on `macos-latest` (20-minute timeout) and no longer triggers automatically on tag pushes.
-
 ## Packaging Task Zip Bundles
 
 Validate and bundle task directories into importable `.zip` archives:
