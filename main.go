@@ -225,9 +225,7 @@ func main() {
 		}
 		return paths[0], nil
 	}
-	service.setLoginItem = func(enabled bool) error {
-		return mygo.App.SetOpenAtLogin(enabled)
-	}
+	service.setLoginItem = setHiddenLoginItem
 	service.notifyDesktop = func(title, body string) {
 		if !mygo.NotificationsSupported() {
 			return
@@ -256,6 +254,7 @@ func main() {
 	})
 
 	mygo.App.WhenReady(func() {
+		ensureHiddenLoginItem(service.GetSettings().LaunchAtLogin)
 		startHidden := mygo.App.WasOpenedAtLogin()
 		for _, arg := range os.Args[1:] {
 			if arg == "--hidden" {
