@@ -29,7 +29,7 @@
   let tab: "notify" | "proxy" | "general" = initialTab;
   let form: AppSettings = { ...settings };
   let baseline = JSON.stringify(settings);
-  let appVersion = "1.1.1";
+  let appVersion = "1.1.2";
   let detected: RuntimeInfo = { shell: "/bin/zsh", python: "", uv: "" };
   let systemProxy: SystemProxyInfo | null = null;
   let loadingProxy = false;

@@ -6,7 +6,6 @@ import (
 	_ "embed"
 	"fmt"
 	"log"
-	"os"
 
 	"github.com/egoist/mygo"
 )
@@ -225,7 +224,9 @@ func main() {
 		}
 		return paths[0], nil
 	}
-	service.setLoginItem = setHiddenLoginItem
+	service.setLoginItem = func(enabled bool) error {
+		return mygo.App.SetOpenAtLogin(enabled)
+	}
 	service.notifyDesktop = func(title, body string) {
 		if !mygo.NotificationsSupported() {
 			return
@@ -254,13 +255,12 @@ func main() {
 	})
 
 	mygo.App.WhenReady(func() {
-		ensureHiddenLoginItem(service.GetSettings().LaunchAtLogin)
-		startHidden := mygo.App.WasOpenedAtLogin()
-		for _, arg := range os.Args[1:] {
-			if arg == "--hidden" {
-				startHidden = true
+		if cfg := service.GetSettings(); cfg.LaunchAtLogin && !mygo.App.OpenAtLogin() {
+			if err := mygo.App.SetOpenAtLogin(true); err != nil {
+				log.Printf("enable login item: %v", err)
 			}
 		}
+		startHidden := mygo.App.WasOpenedAtLogin()
 		shell.startHidden = startHidden
 		shell.window = mygo.NewWindow(mygo.WindowOptions{
 			Title:           "TaskPod",
