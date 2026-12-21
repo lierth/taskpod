@@ -16,7 +16,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -509,6 +511,79 @@ func TestCheckForUpdateAgainstMockGitHub(t *testing.T) {
 	}
 	if !info.HasUpdate || info.LatestVersion != "1.2.0" || info.AssetName != assetName {
 		t.Fatalf("unexpected update info: %+v", info)
+	}
+}
+
+func TestFetchLatestReleaseFallsBackToWebWhenAPIRateLimited(t *testing.T) {
+	assetName := fmt.Sprintf("taskpod-1.2.0-%s.zip", runtime.GOARCH)
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/lierth/taskpod/releases/latest":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `{"message":"API rate limit exceeded"}`)
+		case "/lierth/taskpod/releases/latest":
+			http.Redirect(w, r, srv.URL+"/lierth/taskpod/releases/tag/v1.2.0", http.StatusFound)
+		case "/lierth/taskpod/releases/tag/v1.2.0":
+			_, _ = io.WriteString(w, "<html>release</html>")
+		case "/lierth/taskpod/releases/expanded_assets/v1.2.0":
+			_, _ = fmt.Fprintf(w,
+				`<a href="/lierth/taskpod/releases/download/v1.2.0/%s">zip</a><a href="/lierth/taskpod/releases/download/v1.2.0/SHA256SUMS.txt">sums</a>`,
+				assetName)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	rel, err := fetchLatestGitHubRelease(context.Background(), srv.Client(), srv.URL, srv.URL, "lierth/taskpod")
+	if err != nil {
+		t.Fatalf("fallback fetch: %v", err)
+	}
+	if rel.TagName != "v1.2.0" {
+		t.Fatalf("unexpected tag: %+v", rel)
+	}
+	zipAsset, sumsAsset := selectMacOSZipAsset(rel.Assets, runtime.GOARCH)
+	if zipAsset == nil || zipAsset.Name != assetName {
+		t.Fatalf("expected %s, got %+v (assets=%+v)", assetName, zipAsset, rel.Assets)
+	}
+	if sumsAsset == nil || sumsAsset.BrowserDownloadURL != srv.URL+"/lierth/taskpod/releases/download/v1.2.0/SHA256SUMS.txt" {
+		t.Fatalf("unexpected checksums asset: %+v", sumsAsset)
+	}
+}
+
+func TestDownloadFileRetriesTruncatedResponse(t *testing.T) {
+	content := bytes.Repeat([]byte("taskpod-update-"), 1024)
+	sum := sha256.Sum256(content)
+	wantSHA := hex.EncodeToString(sum[:])
+	var attempts int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := atomic.AddInt32(&attempts, 1)
+		w.Header().Set("Content-Length", strconv.Itoa(len(content)))
+		if n == 1 {
+			_, _ = w.Write(content[:len(content)/2])
+			return
+		}
+		_, _ = w.Write(content)
+	}))
+	defer srv.Close()
+
+	dest := filepath.Join(t.TempDir(), "update.zip")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	gotSHA, err := downloadFileWithSHA256(ctx, srv.Client(), srv.URL+"/update.zip", dest, int64(len(content)), nil)
+	if err != nil {
+		t.Fatalf("download with retry: %v", err)
+	}
+	if gotSHA != wantSHA {
+		t.Fatalf("sha mismatch: got %s want %s", gotSHA, wantSHA)
+	}
+	if atomic.LoadInt32(&attempts) < 2 {
+		t.Fatalf("expected retry, attempts=%d", attempts)
+	}
+	data, err := os.ReadFile(dest)
+	if err != nil || !bytes.Equal(data, content) {
+		t.Fatalf("downloaded file mismatch: len=%d err=%v", len(data), err)
 	}
 }
 

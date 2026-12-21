@@ -31,12 +31,19 @@ bun run build:web
 
 # Package a macOS .app / .dmg / .zip release
 bun run package
+
+# Build the headless Linux web server
+./scripts/build-linux.sh
+
+# Or build/run the Docker image
+docker compose up -d --build   # requires TASKPOD_PASSWORD
 ```
 
 ## Documentation
 
 - [Task Format & Protocol](docs/task-protocol.md)
 - [macOS Packaging & Release Guide](docs/packaging.md)
+- [Linux Web Server Deployment](docs/linux-server.md)
 
 ## Example Packages
 

@@ -1,9 +1,12 @@
+//go:build !web
+
 package main
 
 import (
 	_ "embed"
 	"fmt"
 	"log"
+	"os"
 
 	"github.com/egoist/mygo"
 )
@@ -14,18 +17,20 @@ var trayMark []byte
 var trayAction = mygo.NewEvent[string]("trayAction")
 
 type appShell struct {
-	service   *TaskService
-	window    *mygo.Window
-	tray      *mygo.Tray
-	trayTitle string
-	policy    mygo.ActivationPolicy
-	quitting  bool
+	service     *TaskService
+	window      *mygo.Window
+	tray        *mygo.Tray
+	trayTitle   string
+	policy      mygo.ActivationPolicy
+	quitting    bool
+	startHidden bool
 }
 
 func (a *appShell) showWindow() {
 	if a.window == nil {
 		return
 	}
+	a.startHidden = false
 	if a.window.IsMinimized() {
 		a.window.Restore()
 	}
@@ -114,10 +119,11 @@ func (a *appShell) syncTray() {
 	if cfg.ShowInMenuBar {
 		desiredPolicy = mygo.ActivationPolicyAccessory
 	}
-	if desiredPolicy != a.policy {
+	policyChanged := desiredPolicy != a.policy
+	if policyChanged {
 		a.policy = desiredPolicy
 		mygo.App.SetActivationPolicy(desiredPolicy)
-		if desiredPolicy == mygo.ActivationPolicyRegular {
+		if desiredPolicy == mygo.ActivationPolicyRegular && !a.startHidden {
 			a.showWindow()
 		}
 	}
@@ -128,7 +134,9 @@ func (a *appShell) syncTray() {
 			a.tray = nil
 			a.trayTitle = ""
 		}
-		a.showWindow()
+		if policyChanged && !a.startHidden {
+			a.showWindow()
+		}
 		return
 	}
 
@@ -249,6 +257,12 @@ func main() {
 
 	mygo.App.WhenReady(func() {
 		startHidden := mygo.App.WasOpenedAtLogin()
+		for _, arg := range os.Args[1:] {
+			if arg == "--hidden" {
+				startHidden = true
+			}
+		}
+		shell.startHidden = startHidden
 		shell.window = mygo.NewWindow(mygo.WindowOptions{
 			Title:           "TaskPod",
 			Width:           1060,

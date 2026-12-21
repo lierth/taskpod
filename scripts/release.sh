@@ -31,17 +31,19 @@ Options:
   --skip-build        Upload existing artifacts in --out without rebuilding
   -h, --help          Show this help message
 
-Authentication (first available is used):
-  1. GITHUB_TOKEN environment variable
+Authentication (first available with write access is used):
+  1. GITHUB_TOKEN / GH_TOKEN environment variable
   2. macOS Keychain item (service="taskpod-github-release", account="lierth")
      Store once with:
        security add-generic-password -U -s taskpod-github-release -a lierth -w "<FINE_GRAINED_PAT>"
-  3. gh CLI (only when active account matches repo owner "lierth")
+  3. gh CLI token (prefers account "lierth" when logged in)
+
+The token must have Contents: Read and write permission on lierth/taskpod.
 
 Examples:
   ./scripts/release.sh 1.0.0
   ./scripts/release.sh --build-only 1.0.0
-  ./scripts/release.sh --sign "Developer ID Application: Example (TEAMID)" 1.0.1
+  ./scripts/release.sh --sign "Developer ID Application: Example (TEAMID)" 1.1.0
 EOF
 }
 
@@ -109,6 +111,114 @@ if [[ "$TAG" == *-* ]]; then
   PRERELEASE=1
 fi
 
+resolve_token() {
+  if [[ -n "${GITHUB_TOKEN:-}" ]]; then
+    printf '%s' "$GITHUB_TOKEN"
+    return 0
+  fi
+  if [[ -n "${GH_TOKEN:-}" ]]; then
+    printf '%s' "$GH_TOKEN"
+    return 0
+  fi
+  if command -v security >/dev/null 2>&1; then
+    local kc_tok=""
+    if kc_tok="$(security find-generic-password -s "$KEYCHAIN_SERVICE" -a "$KEYCHAIN_ACCOUNT" -w 2>/dev/null)" && [[ -n "$kc_tok" ]]; then
+      printf '%s' "$kc_tok"
+      return 0
+    fi
+    if kc_tok="$(security find-generic-password -s "$KEYCHAIN_SERVICE" -w 2>/dev/null)" && [[ -n "$kc_tok" ]]; then
+      printf '%s' "$kc_tok"
+      return 0
+    fi
+  fi
+  if command -v gh >/dev/null 2>&1; then
+    local gh_tok=""
+    if gh_tok="$(gh auth token --user "$KEYCHAIN_ACCOUNT" 2>/dev/null)" && [[ -n "$gh_tok" ]]; then
+      printf '%s' "$gh_tok"
+      return 0
+    fi
+    if gh_tok="$(gh auth token 2>/dev/null)" && [[ -n "$gh_tok" ]]; then
+      printf '%s' "$gh_tok"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+TOKEN=""
+BRANCH=""
+if [[ "$BUILD_ONLY" -eq 0 ]]; then
+  BRANCH="$(git symbolic-ref --short HEAD 2>/dev/null || true)"
+  if [[ -z "$BRANCH" || "$BRANCH" == "HEAD" ]]; then
+    echo "error: release must be made from a local branch (detached HEAD not supported)" >&2
+    exit 1
+  fi
+  if [[ -n "$(git status --porcelain)" ]]; then
+    echo "error: working tree has uncommitted changes; commit them before releasing" >&2
+    exit 1
+  fi
+  if ! TOKEN="$(resolve_token)" || [[ -z "$TOKEN" ]]; then
+    cat >&2 <<EOF
+error: no GitHub token found for ${REPO} (account: ${KEYCHAIN_ACCOUNT}).
+
+Create a Fine-Grained PAT for ${REPO} with Contents: Read and write, then store it once in macOS Keychain:
+  security add-generic-password -U -s ${KEYCHAIN_SERVICE} -a ${KEYCHAIN_ACCOUNT} -w "<YOUR_PAT>"
+
+Or pass GITHUB_TOKEN/GH_TOKEN in the environment, then re-run:
+  ./scripts/release.sh --skip-build ${VERSION}
+EOF
+    exit 1
+  fi
+  if ! RELEASE_GH_TOKEN="$TOKEN" python3 - "$REPO" "$KEYCHAIN_ACCOUNT" <<'PY'
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+
+repo = sys.argv[1]
+expected_account = sys.argv[2]
+token = os.environ["RELEASE_GH_TOKEN"]
+headers = {
+    "Accept": "application/vnd.github+json",
+    "Authorization": f"Bearer {token}",
+    "X-GitHub-Api-Version": "2022-11-28",
+    "User-Agent": "TaskPod-Release-Script",
+}
+
+
+def get(path):
+    req = urllib.request.Request("https://api.github.com" + path, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8") or "{}")
+    except urllib.error.HTTPError as e:
+        return e.code, {"error": e.read().decode("utf-8", errors="replace")}
+
+
+status, user = get("/user")
+login = user.get("login", "unknown") if status == 200 else "unknown"
+status, info = get(f"/repos/{repo}")
+if status != 200:
+    raise SystemExit(
+        f"error: GitHub token for {login} cannot access {repo} (HTTP {status}): {info}\n"
+        f"Hint: login as {expected_account} with `gh auth login`, "
+        "or store a Fine-Grained PAT with Contents: Read and write."
+    )
+if not (info.get("permissions") or {}).get("push"):
+    raise SystemExit(
+        f"error: GitHub token for {login} lacks write permission on {repo}.\n"
+        "Store a Fine-Grained PAT with Contents: Read and write in Keychain:\n"
+        "  security add-generic-password -U -s taskpod-github-release -a lierth -w \"<YOUR_PAT>\"\n"
+        "or export GITHUB_TOKEN before running this script."
+    )
+print(f"Authenticated as {login} with write access to {repo}")
+PY
+  then
+    exit 1
+  fi
+fi
+
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
   echo "==> Building TaskPod ${TAG} (darwin/arm64 + darwin/amd64)"
   ./scripts/package.sh --platform darwin/arm64 --version "$VERSION" --sign "$SIGN_IDENTITY" --out "$OUT_DIR"
@@ -136,49 +246,18 @@ if [[ "$BUILD_ONLY" -eq 1 ]]; then
   exit 0
 fi
 
-resolve_token() {
-  if [[ -n "${GITHUB_TOKEN:-}" ]]; then
-    printf '%s' "$GITHUB_TOKEN"
-    return 0
-  fi
-  if command -v security >/dev/null 2>&1; then
-    local kc_tok=""
-    if kc_tok="$(security find-generic-password -s "$KEYCHAIN_SERVICE" -a "$KEYCHAIN_ACCOUNT" -w 2>/dev/null)" && [[ -n "$kc_tok" ]]; then
-      printf '%s' "$kc_tok"
-      return 0
-    fi
-  fi
-  if command -v gh >/dev/null 2>&1; then
-    local active_user=""
-    active_user="$(gh api user --jq .login 2>/dev/null || true)"
-    if [[ "$active_user" == "$KEYCHAIN_ACCOUNT" ]]; then
-      gh auth token 2>/dev/null
-      return 0
-    fi
-  fi
-  return 1
-}
-
-TOKEN=""
-if ! TOKEN="$(resolve_token)" || [[ -z "$TOKEN" ]]; then
-  cat >&2 <<EOF
-error: no GitHub token found for ${REPO} (account: ${KEYCHAIN_ACCOUNT}).
-
-Create a Fine-Grained PAT for ${REPO} with Contents: Read and write, then store it once in macOS Keychain:
-  security add-generic-password -U -s ${KEYCHAIN_SERVICE} -a ${KEYCHAIN_ACCOUNT} -w "<YOUR_PAT>"
-
-Then re-run:
-  ./scripts/release.sh --skip-build ${VERSION}
-EOF
-  exit 1
-fi
+echo "==> Pushing branch ${BRANCH} to origin"
+git push origin "$BRANCH"
 
 if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
   echo "==> Creating tag ${TAG}"
   git tag -a "$TAG" -m "Release TaskPod ${TAG}"
+elif [[ "$(git rev-list -n1 "$TAG")" != "$(git rev-parse HEAD)" ]]; then
+  echo "error: tag ${TAG} exists but does not point to HEAD" >&2
+  exit 1
 fi
 echo "==> Ensuring tag ${TAG} is pushed to origin"
-git push origin "$TAG"
+git push origin "refs/tags/${TAG}:refs/tags/${TAG}"
 
 echo "==> Publishing GitHub Release ${TAG} to ${REPO}"
 RELEASE_GH_TOKEN="$TOKEN" python3 - "$REPO" "$TAG" "$PRERELEASE" "$NOTES_FILE" "${ASSETS[@]}" <<'PY'

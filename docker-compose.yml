@@ -1,0 +1,20 @@
+services:
+  taskpod:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: taskpod:local
+    container_name: taskpod
+    restart: unless-stopped
+    ports:
+      - "${TASKPOD_PORT:-8787}:8787"
+    environment:
+      TASKPOD_PASSWORD: "${TASKPOD_PASSWORD:?TASKPOD_PASSWORD is required}"
+      TASKPOD_ADDR: "0.0.0.0:8787"
+      TASKPOD_DATA_DIR: "/var/lib/taskpod"
+      TZ: "${TZ:-Asia/Shanghai}"
+    volumes:
+      - taskpod-data:/var/lib/taskpod
+
+volumes:
+  taskpod-data:

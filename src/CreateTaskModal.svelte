@@ -6,6 +6,8 @@
   export let initialTab: "script" | "import" | "binary" = "script";
   export let pendingFile: File | null = null;
 
+  const webMode = typeof window !== "undefined" && window.__TASKPOD_WEB__ === true;
+
   const dispatch = createEventDispatcher<{
     close: void;
     created: Task;
@@ -287,18 +289,22 @@ print(f"TaskPod python task finished at {datetime.now().strftime('%H:%M:%S')}")
               <Icons name="upload" size={14} />
               选择文件（.sh / .py / 二进制 / .zip）
             </button>
-            <button class="secondary" disabled={!trustConfirmed || busy} on:click={importDir}>
-              <Icons name="folder" size={14} />
-              选择任务目录
-            </button>
+            {#if !webMode}
+              <button class="secondary" disabled={!trustConfirmed || busy} on:click={importDir}>
+                <Icons name="folder" size={14} />
+                选择任务目录
+              </button>
+            {/if}
           {/if}
         </div>
       {:else}
         <div class="field">
           <label for="bin-path">可执行文件路径</label>
           <div class="path-picker">
-            <input id="bin-path" type="text" class="mono" bind:value={binaryPath} placeholder="/opt/homebrew/bin/rclone" />
-            <button type="button" class="secondary" on:click={pickBinary}>浏览…</button>
+            <input id="bin-path" type="text" class="mono" bind:value={binaryPath} placeholder="/usr/local/bin/rclone" />
+            {#if !webMode}
+              <button type="button" class="secondary" on:click={pickBinary}>浏览…</button>
+            {/if}
           </div>
         </div>
         <div class="field-row">

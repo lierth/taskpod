@@ -928,7 +928,7 @@ func (s *TaskService) CheckForUpdate() (UpdateInfo, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	rel, err := fetchLatestGitHubRelease(ctx, client, apiBase, githubRepoSlug)
+	rel, err := fetchLatestGitHubRelease(ctx, client, apiBase, "", githubRepoSlug)
 	if err != nil {
 		return UpdateInfo{}, err
 	}

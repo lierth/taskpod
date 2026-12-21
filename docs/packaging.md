@@ -35,20 +35,22 @@ Whenever exported Go methods or structs on `TaskService` change, regenerate `src
 bun run generate
 ```
 
-## Local Release (Recommended)
+## Local Release
 
-Because GitHub Actions hosted macOS runners frequently queue, use [scripts/release.sh](../scripts/release.sh) to build both `arm64` and `amd64` packages locally in ~10 seconds and publish directly to GitHub Releases:
+The GitHub Actions release workflow has been removed. [scripts/release.sh](../scripts/release.sh) builds both `arm64` and `amd64` packages locally, pushes the current branch and tag to `origin`, and publishes the GitHub Release directly with the GitHub API.
 
 ```bash
 # One-time setup: store a Fine-Grained PAT (Contents: Read & Write on lierth/taskpod) in macOS Keychain
 security add-generic-password -U -s taskpod-github-release -a lierth -w "<YOUR_PAT>"
 
-# Build arm64 + amd64 (.dmg, .zip, SHA256SUMS.txt) and publish v1.0.0
+# Build arm64 + amd64 (.dmg, .zip, SHA256SUMS.txt), push branch + tag, and publish v1.0.0
 ./scripts/release.sh 1.0.0
 
 # Build locally without uploading
 ./scripts/release.sh --build-only 1.0.0
 ```
+
+The script validates the token belongs to an account with write access to `lierth/taskpod` before building, and refuses to release from a dirty working tree or detached HEAD. Tokens are resolved from `GITHUB_TOKEN`/`GH_TOKEN`, the `taskpod-github-release` Keychain item, or `gh auth token` (preferring the `lierth` account).
 
 ## Packaging Task Zip Bundles
 

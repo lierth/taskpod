@@ -24,10 +24,12 @@
     { id: "dark", label: "深色" },
   ] as const;
 
+  const webMode = typeof window !== "undefined" && window.__TASKPOD_WEB__ === true;
+
   let tab: "notify" | "proxy" | "general" = initialTab;
   let form: AppSettings = { ...settings };
   let baseline = JSON.stringify(settings);
-  let appVersion = "1.0.1";
+  let appVersion = "1.1.0";
   let detected: RuntimeInfo = { shell: "/bin/zsh", python: "", uv: "" };
   let systemProxy: SystemProxyInfo | null = null;
   let loadingProxy = false;
@@ -224,48 +226,53 @@
           </div>
 
           <div class="setting-card">
-            <div class="setting-row">
-              <div class="setting-row-title">
-                菜单栏图标
-                <div class="setting-row-sub">关闭窗口后在菜单栏后台运行</div>
+            {#if !webMode}
+              <div class="setting-row">
+                <div class="setting-row-title">
+                  菜单栏图标
+                  <div class="setting-row-sub">关闭窗口后在菜单栏后台运行</div>
+                </div>
+                <button
+                  type="button"
+                  class="toggle"
+                  class:on={form.showInMenuBar}
+                  aria-label="菜单栏图标"
+                  aria-pressed={form.showInMenuBar}
+                  on:click={() => (form.showInMenuBar = !form.showInMenuBar)}
+                >
+                  <span></span>
+                </button>
               </div>
-              <button
-                type="button"
-                class="toggle"
-                class:on={form.showInMenuBar}
-                aria-label="菜单栏图标"
-                aria-pressed={form.showInMenuBar}
-                on:click={() => (form.showInMenuBar = !form.showInMenuBar)}
-              >
-                <span></span>
-              </button>
-            </div>
-            <div class="setting-row">
-              <div class="setting-row-title">登录 macOS 时后台启动</div>
-              <button
-                type="button"
-                class="toggle"
-                class:on={form.launchAtLogin}
-                aria-label="登录 macOS 时后台启动"
-                aria-pressed={form.launchAtLogin}
-                on:click={() => (form.launchAtLogin = !form.launchAtLogin)}
-              >
-                <span></span>
-              </button>
-            </div>
-            <div class="setting-row">
-              <div class="setting-row-title">macOS 本地通知</div>
-              <button
-                type="button"
-                class="toggle"
-                class:on={form.systemNotify}
-                aria-label="macOS 本地通知"
-                aria-pressed={form.systemNotify}
-                on:click={() => (form.systemNotify = !form.systemNotify)}
-              >
-                <span></span>
-              </button>
-            </div>
+              <div class="setting-row">
+                <div>
+                  <div class="setting-row-title">登录 macOS 时后台启动</div>
+                  <div class="setting-row-sub">静默启动，不打开主窗口</div>
+                </div>
+                <button
+                  type="button"
+                  class="toggle"
+                  class:on={form.launchAtLogin}
+                  aria-label="登录 macOS 时后台启动"
+                  aria-pressed={form.launchAtLogin}
+                  on:click={() => (form.launchAtLogin = !form.launchAtLogin)}
+                >
+                  <span></span>
+                </button>
+              </div>
+              <div class="setting-row">
+                <div class="setting-row-title">macOS 本地通知</div>
+                <button
+                  type="button"
+                  class="toggle"
+                  class:on={form.systemNotify}
+                  aria-label="macOS 本地通知"
+                  aria-pressed={form.systemNotify}
+                  on:click={() => (form.systemNotify = !form.systemNotify)}
+                >
+                  <span></span>
+                </button>
+              </div>
+            {/if}
             <div class="setting-row">
               <div class="setting-row-title">启动时自动检查更新</div>
               <button

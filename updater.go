@@ -7,11 +7,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -20,7 +24,7 @@ import (
 
 const (
 	githubRepoSlug = "lierth/taskpod"
-	fallbackAppVer = "1.0.1"
+	fallbackAppVer = "1.1.0"
 )
 
 type githubRelease struct {
@@ -167,7 +171,30 @@ func selectMacOSZipAsset(assets []githubAsset, arch string) (zipAsset *githubAss
 	}
 }
 
-func fetchLatestGitHubRelease(ctx context.Context, client *http.Client, apiBaseURL, repo string) (githubRelease, error) {
+var releaseAssetHrefRe = regexp.MustCompile(`href="(/[^"]*/releases/download/[^"]+)"`)
+
+func githubAPIToken() string {
+	for _, key := range []string{"TASKPOD_GITHUB_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"} {
+		if token := strings.TrimSpace(os.Getenv(key)); token != "" {
+			return token
+		}
+	}
+	return ""
+}
+
+func fetchLatestGitHubRelease(ctx context.Context, client *http.Client, apiBaseURL, webBaseURL, repo string) (githubRelease, error) {
+	rel, err := fetchLatestGitHubReleaseFromAPI(ctx, client, apiBaseURL, repo)
+	if err == nil {
+		return rel, nil
+	}
+	fallback, fallbackErr := fetchLatestGitHubReleaseFromWeb(ctx, client, webBaseURL, repo)
+	if fallbackErr == nil {
+		return fallback, nil
+	}
+	return githubRelease{}, fmt.Errorf("%w（备用页面查询也失败: %v）", err, fallbackErr)
+}
+
+func fetchLatestGitHubReleaseFromAPI(ctx context.Context, client *http.Client, apiBaseURL, repo string) (githubRelease, error) {
 	if strings.TrimSpace(apiBaseURL) == "" {
 		apiBaseURL = "https://api.github.com"
 	}
@@ -178,6 +205,9 @@ func fetchLatestGitHubRelease(ctx context.Context, client *http.Client, apiBaseU
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "TaskPod-Updater")
+	if token := githubAPIToken(); token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -198,6 +228,98 @@ func fetchLatestGitHubRelease(ctx context.Context, client *http.Client, apiBaseU
 		return githubRelease{}, fmt.Errorf("解析 Release 信息失败: %w", err)
 	}
 	return rel, nil
+}
+
+// fetchLatestGitHubReleaseFromWeb avoids the unauthenticated GitHub API rate limit by
+// resolving the latest tag through the web redirect and reading the public asset list.
+func fetchLatestGitHubReleaseFromWeb(ctx context.Context, client *http.Client, webBaseURL, repo string) (githubRelease, error) {
+	webBaseURL = strings.TrimRight(strings.TrimSpace(webBaseURL), "/")
+	if webBaseURL == "" {
+		webBaseURL = "https://github.com"
+	}
+	base := webBaseURL + "/" + strings.Trim(repo, "/")
+
+	tag, err := resolveLatestReleaseTag(ctx, client, base+"/releases/latest")
+	if err != nil {
+		return githubRelease{}, err
+	}
+	assets, err := fetchReleaseAssetsFromWeb(ctx, client, base, tag)
+	if err != nil {
+		return githubRelease{}, err
+	}
+	return githubRelease{
+		TagName: tag,
+		HTMLURL: base + "/releases/tag/" + url.PathEscape(tag),
+		Assets:  assets,
+	}, nil
+}
+
+func resolveLatestReleaseTag(ctx context.Context, client *http.Client, latestURL string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, latestURL, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", "TaskPod-Updater")
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("连接 GitHub 失败: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("查询最新 Release 失败: HTTP %d", resp.StatusCode)
+	}
+	const marker = "/releases/tag/"
+	idx := strings.LastIndex(resp.Request.URL.Path, marker)
+	if idx < 0 {
+		return "", errors.New("无法从 GitHub 页面解析最新版本标签")
+	}
+	tag, err := url.PathUnescape(resp.Request.URL.Path[idx+len(marker):])
+	if err != nil || strings.TrimSpace(tag) == "" {
+		return "", errors.New("无法从 GitHub 页面解析最新版本标签")
+	}
+	return strings.TrimSpace(tag), nil
+}
+
+func fetchReleaseAssetsFromWeb(ctx context.Context, client *http.Client, base, tag string) ([]githubAsset, error) {
+	assetURL := base + "/releases/expanded_assets/" + url.PathEscape(tag)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, assetURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "TaskPod-Updater")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("获取更新包列表失败: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("获取更新包列表失败: HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	if err != nil {
+		return nil, err
+	}
+	origin := base
+	if idx := strings.Index(base, "://"); idx >= 0 {
+		if rest := base[idx+3:]; strings.Contains(rest, "/") {
+			origin = base[:idx+3+strings.IndexByte(rest, '/')]
+		}
+	}
+	seen := map[string]bool{}
+	var assets []githubAsset
+	for _, m := range releaseAssetHrefRe.FindAllStringSubmatch(string(data), -1) {
+		href := html.UnescapeString(m[1])
+		name := path.Base(href)
+		if name == "" || name == "." || name == "/" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		assets = append(assets, githubAsset{Name: name, BrowserDownloadURL: origin + href})
+	}
+	if len(assets) == 0 {
+		return nil, errors.New("未在 GitHub Release 页面找到可用附件")
+	}
+	return assets, nil
 }
 
 func fetchExpectedSHA256(ctx context.Context, client *http.Client, sumsURL, targetAssetName string) (string, error) {
@@ -241,18 +363,48 @@ func downloadFileWithSHA256(
 	expectedSize int64,
 	onProgress func(downloaded, total int64),
 ) (string, error) {
+	const maxAttempts = 3
+	var lastErr error
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		sha, retryable, err := downloadFileOnce(ctx, client, downloadURL, destPath, expectedSize, onProgress)
+		if err == nil {
+			return sha, nil
+		}
+		lastErr = err
+		if !retryable || ctx.Err() != nil || attempt == maxAttempts {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(time.Duration(attempt) * 300 * time.Millisecond):
+		}
+	}
+	return "", lastErr
+}
+
+func downloadFileOnce(
+	ctx context.Context,
+	client *http.Client,
+	downloadURL string,
+	destPath string,
+	expectedSize int64,
+	onProgress func(downloaded, total int64),
+) (string, bool, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, nil)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	req.Header.Set("User-Agent", "TaskPod-Updater")
+	req.Header.Set("Accept", "application/octet-stream")
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("下载更新包失败: %w", err)
+		return "", true, fmt.Errorf("下载更新包失败: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("下载更新包失败: HTTP %d", resp.StatusCode)
+		retryable := resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests
+		return "", retryable, fmt.Errorf("下载更新包失败: HTTP %d", resp.StatusCode)
 	}
 
 	total := resp.ContentLength
@@ -262,7 +414,7 @@ func downloadFileWithSHA256(
 
 	out, err := os.OpenFile(destPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	defer out.Close()
 
@@ -275,7 +427,7 @@ func downloadFileWithSHA256(
 		n, readErr := resp.Body.Read(buf)
 		if n > 0 {
 			if _, err := out.Write(buf[:n]); err != nil {
-				return "", err
+				return "", false, err
 			}
 			_, _ = hasher.Write(buf[:n])
 			downloaded += int64(n)
@@ -288,16 +440,19 @@ func downloadFileWithSHA256(
 			break
 		}
 		if readErr != nil {
-			return "", fmt.Errorf("读取更新包中断: %w", readErr)
+			return "", true, fmt.Errorf("读取更新包中断: %w", readErr)
 		}
 	}
 	if err := out.Close(); err != nil {
-		return "", err
+		return "", false, err
+	}
+	if total > 0 && downloaded != total {
+		return "", true, fmt.Errorf("下载更新包不完整（%d/%d 字节）", downloaded, total)
 	}
 	if onProgress != nil {
 		onProgress(downloaded, total)
 	}
-	return hex.EncodeToString(hasher.Sum(nil)), nil
+	return hex.EncodeToString(hasher.Sum(nil)), true, nil
 }
 
 // installAppBundleFromZip extracts a macOS .zip release archive, verifies signature, and atomically replaces bundlePath.

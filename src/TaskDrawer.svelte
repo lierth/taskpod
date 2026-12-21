@@ -21,6 +21,8 @@
     openSettings: "notify" | "proxy" | "general";
   }>();
 
+  const webMode = typeof window !== "undefined" && window.__TASKPOD_WEB__ === true;
+
   const INTERVAL_PRESETS = [
     { label: "30秒", seconds: 30 },
     { label: "1分钟", seconds: 60 },
@@ -665,10 +667,12 @@
             {/if}
           </button>
         {/if}
-        <button class="secondary" on:click={openFolder}>
-          <Icons name="folder" size={14} />
-          打开目录
-        </button>
+        {#if !webMode}
+          <button class="secondary" on:click={openFolder}>
+            <Icons name="folder" size={14} />
+            打开目录
+          </button>
+        {/if}
         {#if !task.externalPath}
           <button class="secondary" on:click={exportPkg}>
             <Icons name="download" size={14} />

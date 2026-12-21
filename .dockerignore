@@ -1,0 +1,14 @@
+.git
+.gitignore
+.agents
+node_modules
+dist
+build
+.mygo
+.DS_Store
+monitors
+tasks
+docs
+examples
+scripts
+*.syso
