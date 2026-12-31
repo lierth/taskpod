@@ -5,6 +5,18 @@ declare global {
   }
 }
 
+interface WebAppLifecycle {
+  mountApp: () => void;
+  unmountApp: () => void;
+}
+
+let lifecycle: WebAppLifecycle | null = null;
+let loginVisible = false;
+
+export function setWebAppLifecycle(hooks: WebAppLifecycle): void {
+  lifecycle = hooks;
+}
+
 function requestError(message: string): Error {
   const err = new Error(message);
   err.name = "CallError";
@@ -12,32 +24,56 @@ function requestError(message: string): Error {
 }
 
 export function showLogin(message = ""): void {
+  lifecycle?.unmountApp();
   const root = document.getElementById("app");
   if (!root) return;
+
+  if (loginVisible) {
+    const existingErr = root.querySelector<HTMLElement>(".web-login-error");
+    if (existingErr && message) existingErr.textContent = message;
+    return;
+  }
+
+  loginVisible = true;
   root.innerHTML = "";
-  const screen = document.createElement("div");
+
+  const screen = document.createElement("main");
   screen.className = "web-login-screen";
+
   const card = document.createElement("form");
   card.className = "web-login-card";
+
+  const brand = document.createElement("div");
+  brand.className = "web-login-brand";
+  brand.innerHTML = `<svg width="20" height="20" viewBox="0 0 44 44" fill="none" aria-hidden="true"><path stroke="currentColor" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round" d="M 24.5 10 H 16 A 8 8 0 0 0 8 18 V 28 A 8 8 0 0 0 16 36 H 26 A 8 8 0 0 0 34 28 V 19.5"/><path fill="currentColor" d="M 18.6 17.5 A 1.5 1.5 0 0 0 16.3 18.8 V 27.2 A 1.5 1.5 0 0 0 18.6 28.5 L 25.9 24.3 A 1.5 1.5 0 0 0 25.9 21.7 L 18.6 17.5 Z"/><circle fill="currentColor" cx="33.2" cy="10.8" r="4.3"/></svg>`;
   const title = document.createElement("h1");
   title.textContent = "TaskPod";
-  const hint = document.createElement("p");
-  hint.className = "web-login-hint";
-  hint.textContent = "请输入管理密码";
+  brand.append(title);
+
+  const label = document.createElement("label");
+  label.htmlFor = "web-login-password";
+  label.className = "sr-only";
+  label.textContent = "管理密码";
+
   const input = document.createElement("input");
+  input.id = "web-login-password";
   input.type = "password";
   input.autocomplete = "current-password";
   input.placeholder = "管理密码";
   input.required = true;
   input.className = "web-login-input";
+
   const error = document.createElement("div");
   error.className = "web-login-error";
+  error.setAttribute("role", "alert");
   error.textContent = message;
+
   const button = document.createElement("button");
   button.type = "submit";
   button.className = "web-login-button";
   button.textContent = "登录";
-  card.append(title, hint, input, error, button);
+
+  card.append(brand, label, input, error, button);
   screen.append(card);
   root.append(screen);
   input.focus();
@@ -54,7 +90,12 @@ export function showLogin(message = ""): void {
         body: JSON.stringify({ password: input.value }),
       });
       if (res.ok) {
-        window.location.reload();
+        loginVisible = false;
+        if (lifecycle) {
+          lifecycle.mountApp();
+        } else {
+          window.location.reload();
+        }
         return;
       }
       const data = await res.json().catch(() => ({}));
@@ -91,7 +132,7 @@ async function invoke(method: string, args: unknown[]): Promise<unknown> {
     return null;
   }
   if (method === "TaskService.PickLocalFile" || method === "TaskService.PickAndImportDirectory") {
-    throw requestError("网页部署不支持本机文件选择窗口，请使用上传导入或填写服务器路径");
+    throw requestError("网页模式不支持本机文件选择，请直接上传或填写路径");
   }
   const res = await fetch("/api/call", {
     method: "POST",
@@ -112,6 +153,7 @@ async function invoke(method: string, args: unknown[]): Promise<unknown> {
 
 export function installWebRuntime(): void {
   window.__TASKPOD_WEB__ = true;
+  document.documentElement.dataset.web = "1";
   const listeners = new Map<string, Set<(...args: unknown[]) => void>>();
   window.mygo = {
     call: (method: string, ...args: unknown[]) => invoke(method, args),

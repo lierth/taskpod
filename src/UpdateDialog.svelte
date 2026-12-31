@@ -2,6 +2,7 @@
   import { createEventDispatcher, onDestroy, onMount } from "svelte";
   import Icons from "./Icons.svelte";
   import { TaskService, type UpdateInfo, type UpdateProgress } from "./mygo";
+  import { focusTrap, formatError } from "./ui";
 
   export let initialInfo: UpdateInfo | null = null;
   export let autoCheck = true;
@@ -25,6 +26,7 @@
     error: "",
   };
   let pollTimer: ReturnType<typeof setInterval> | null = null;
+  let pollInFlight = false;
 
   onMount(async () => {
     try {
@@ -48,11 +50,6 @@
     }
   }
 
-  function formatErr(err: unknown): string {
-    const raw = err instanceof Error ? err.message : String(err);
-    return raw.replace(/^CallError:\s*/i, "").trim();
-  }
-
   async function checkNow() {
     checking = true;
     errorMsg = "";
@@ -61,7 +58,7 @@
       currentVersion = info.currentVersion;
       dispatch("checked", info);
     } catch (err) {
-      errorMsg = formatErr(err);
+      errorMsg = formatError(err);
     } finally {
       checking = false;
     }
@@ -81,6 +78,8 @@
     };
 
     pollTimer = setInterval(async () => {
+      if (pollInFlight || document.hidden) return;
+      pollInFlight = true;
       try {
         progress = await TaskService.getUpdateProgress();
         if (progress.stage === "error" || progress.stage === "relaunching") {
@@ -88,16 +87,19 @@
         }
       } catch {
         // Ignore transient poll errors while restarting.
+      } finally {
+        pollInFlight = false;
       }
-    }, 200);
+    }, 250);
 
     try {
       await TaskService.downloadAndInstallUpdate();
       progress = await TaskService.getUpdateProgress();
     } catch (err) {
-      errorMsg = formatErr(err);
-      stopPolling();
+      errorMsg = formatError(err);
       installing = false;
+    } finally {
+      stopPolling();
     }
   }
 
@@ -105,7 +107,7 @@
     try {
       await TaskService.openExternalURL(info?.releaseUrl || "https://github.com/lierth/taskpod/releases");
     } catch (err) {
-      errorMsg = formatErr(err);
+      errorMsg = formatError(err);
     }
   }
 
@@ -128,7 +130,7 @@
   role="presentation"
   on:click={(e) => !installing && e.currentTarget === e.target && dispatch("close")}
 >
-  <div class="dialog compact" role="dialog" aria-modal="true" aria-label="检查更新">
+  <div class="dialog compact" role="dialog" aria-modal="true" aria-label="检查更新" use:focusTrap>
     <div class="pane-header">
       <div class="pane-header-title">
         <h2>检查更新</h2>
@@ -146,29 +148,16 @@
 
     <div class="pane-body">
       {#if errorMsg}
-        <div class="notice error selectable">
+        <div class="notice error selectable" role="alert">
           <span class="notice-icon"><Icons name="x" size={14} /></span>
           <div class="notice-body">{errorMsg}</div>
         </div>
       {/if}
 
       {#if checking}
-        <div class="notice neutral" style="margin-bottom: 0;">
-          <span class="notice-icon">
-            <svg class="spinner-svg" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-              <circle
-                class="spinner-ring"
-                cx="8"
-                cy="8"
-                r="5.5"
-                stroke="currentColor"
-                stroke-width="1.5"
-                stroke-dasharray="22 12"
-                stroke-linecap="round"
-              />
-            </svg>
-          </span>
-          <div class="notice-body">正在检查最新版本…</div>
+        <div class="notice neutral notice-flush">
+          <span class="notice-icon"><Icons name="spinner" size={14} /></span>
+          <div class="notice-body">正在检查更新…</div>
         </div>
       {:else if info}
         {#if info.hasUpdate}
@@ -186,16 +175,9 @@
           </div>
 
           {#if info.releaseNotes}
-            <div class="field" style="margin-top: 12px;">
+            <div class="field release-notes-wrap">
               <span class="field-label">更新内容</span>
-              <div class="code-box selectable" style="max-height: 180px;">{info.releaseNotes}</div>
-            </div>
-          {/if}
-
-          {#if !info.canSelfUpdate}
-            <div class="notice warning" style="margin-top: 12px; margin-bottom: 0;">
-              <span class="notice-icon"><Icons name="alert" size={14} /></span>
-              <div class="notice-body">当前环境不支持一键替换安装，请点击下方按钮前往浏览器下载。</div>
+              <div class="release-notes selectable">{info.releaseNotes}</div>
             </div>
           {/if}
 
@@ -211,28 +193,39 @@
                   {/if}
                 </span>
               </div>
-              <div class="progress-track">
-                <div class="progress-fill" style="width: {progress.percent}%"></div>
+              <div
+                class="progress-track"
+                role="progressbar"
+                aria-label="更新进度"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={progress.percent}
+              >
+                <div class="progress-fill" style="transform: scaleX({Math.max(0, Math.min(100, progress.percent)) / 100});"></div>
               </div>
             </div>
           {/if}
         {:else}
-          <div class="notice success" style="margin-bottom: 0;">
+          <div class="notice success notice-flush">
             <span class="notice-icon"><Icons name="check" size={14} /></span>
             <div class="notice-body">
               已是最新版本 <span class="num">v{info.currentVersion}</span>
             </div>
           </div>
         {/if}
-      {:else}
-        <p class="hint num">当前版本 v{currentVersion || "1.1.2"}</p>
+      {:else if currentVersion}
+        <p class="hint num">当前版本 v{currentVersion}</p>
       {/if}
     </div>
 
     <div class="pane-footer">
-      <button class="text-button" disabled={checking || installing} on:click={openInBrowser}>
-        Releases
-      </button>
+      {#if !info?.hasUpdate || info.canSelfUpdate}
+        <button class="text-button" disabled={checking || installing} on:click={openInBrowser}>
+          发布页
+        </button>
+      {:else}
+        <span></span>
+      {/if}
       <div class="footer-group">
         {#if !info?.hasUpdate}
           <button class="secondary" disabled={checking || installing} on:click={checkNow}>
@@ -247,7 +240,7 @@
             {installing ? "更新中…" : "更新并重启"}
           </button>
         {:else if info?.hasUpdate}
-          <button class="primary" on:click={openInBrowser}>浏览器下载</button>
+          <button class="primary" on:click={openInBrowser}>前往下载</button>
         {/if}
       </div>
     </div>

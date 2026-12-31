@@ -33,12 +33,13 @@
     | "clock"
     | "link"
     | "mail"
-    | "send";
+    | "send"
+    | "spinner";
   export let size = 15;
 </script>
 
 {#if name === "logo"}
-  <svg class="brand-svg" width={size} height={size} viewBox="0 0 44 44" fill="none" aria-hidden="true">
+  <svg width={size} height={size} viewBox="0 0 44 44" fill="none" aria-hidden="true">
     <path
       stroke="currentColor"
       stroke-width="4.2"
@@ -331,5 +332,18 @@
   <svg width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
     <path d="M13.8 2.4 7.1 9.1" />
     <path d="M13.8 2.4 9.5 13.6 7.1 9.1 2.4 6.7 13.8 2.4Z" />
+  </svg>
+{:else if name === "spinner"}
+  <svg class="spinner-svg" width={size} height={size} viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <circle
+      class="spinner-ring"
+      cx="8"
+      cy="8"
+      r="5.5"
+      stroke="currentColor"
+      stroke-width="1.5"
+      stroke-dasharray="22 12"
+      stroke-linecap="round"
+    />
   </svg>
 {/if}
