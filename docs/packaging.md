@@ -1,60 +1,45 @@
 # macOS Packaging & Release Guide
 
-Use [scripts/package.sh](../scripts/package.sh) to run tests, build the frontend, compile the macOS `.app` bundle via MyGo, verify codesigning, and produce `.dmg`, `.zip`, and `SHA256SUMS.txt`.
+[scripts/package.sh](../scripts/package.sh) runs Go vet/tests, builds the frontend, compiles and signs `TaskPod.app` via MyGo, and outputs `.dmg`, `.zip`, and `SHA256SUMS.txt` under `build/`.
 
-## Common Commands
+## Build Packages
 
 ```bash
-# Default build for Apple Silicon (darwin/arm64)
-./scripts/package.sh
-
-# Intel build (darwin/amd64)
-./scripts/package.sh --platform darwin/amd64
-
-# Universal binary build
-./scripts/package.sh --platform darwin/universal
-
-# Custom signing identity and version override
-./scripts/package.sh --version 1.0.0 --sign "Developer ID Application: Example (TEAMID)"
+./scripts/package.sh                                  # Apple Silicon (darwin/arm64)
+./scripts/package.sh --platform darwin/amd64          # Intel
+./scripts/package.sh --platform darwin/universal      # Universal binary
+./scripts/package.sh --version 1.2.0 --sign "Developer ID Application: ..."
 ```
 
-## Output Artifacts
-
-Under `build/` (configurable via `--out`):
+Artifacts produced in `build/`:
 
 - `darwin-<arch>/TaskPod.app`
 - `taskpod-<version>-<arch>.dmg`
-- `taskpod-<version>-<arch>.zip` (used by the built-in GitHub Release updater)
+- `taskpod-<version>-<arch>.zip` (consumed by the in-app updater)
 - `SHA256SUMS.txt`
 
-## Regenerating Bindings
-
-Whenever exported Go methods or structs on `TaskService` change, regenerate `src/mygo.ts` before building:
+When exported Go methods or structs on `TaskService` change, regenerate TypeScript bindings before building:
 
 ```bash
 bun run generate
 ```
 
-## Local Release
+## Publish a Release
 
-The GitHub Actions release workflow has been removed. [scripts/release.sh](../scripts/release.sh) builds both `arm64` and `amd64` packages locally, pushes the current branch and tag to `origin`, and publishes the GitHub Release directly with the GitHub API.
+[scripts/release.sh](../scripts/release.sh) builds both `arm64` and `amd64` packages locally, pushes the current branch and tag, and creates the GitHub Release via the GitHub API. It requires a clean working tree on a local branch and a token with `Contents: Read and write` on `lierth/taskpod` (resolved from `GITHUB_TOKEN`/`GH_TOKEN`, macOS Keychain item `taskpod-github-release`, or `gh auth token`).
 
 ```bash
-# One-time setup: store a Fine-Grained PAT (Contents: Read & Write on lierth/taskpod) in macOS Keychain
+# One-time Keychain setup
 security add-generic-password -U -s taskpod-github-release -a lierth -w "<YOUR_PAT>"
 
-# Build arm64 + amd64 (.dmg, .zip, SHA256SUMS.txt), push branch + tag, and publish v1.0.0
-./scripts/release.sh 1.0.0
+# Build + push branch/tag + publish GitHub Release
+./scripts/release.sh <version>
 
-# Build locally without uploading
-./scripts/release.sh --build-only 1.0.0
+# Build arm64 + amd64 locally without publishing
+./scripts/release.sh --build-only <version>
 ```
 
-The script validates the token belongs to an account with write access to `lierth/taskpod` before building, and refuses to release from a dirty working tree or detached HEAD. Tokens are resolved from `GITHUB_TOKEN`/`GH_TOKEN`, the `taskpod-github-release` Keychain item, or `gh auth token` (preferring the `lierth` account).
-
-## Packaging Task Zip Bundles
-
-Validate and bundle task directories into importable `.zip` archives:
+## Pack Example Task Bundles
 
 ```bash
 ./scripts/pack-task.sh --test examples/hello-shell --out build/tasks
