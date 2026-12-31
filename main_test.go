@@ -750,3 +750,171 @@ func TestListTasksOrderIsDeterministicOnSameCreatedAt(t *testing.T) {
 		t.Fatalf("unexpected deterministic order: %s, %s, %s", first[0].Name, first[1].Name, first[2].Name)
 	}
 }
+
+func TestRestartSkipsOverdueSchedulesInsteadOfCatchingUp(t *testing.T) {
+	dir := t.TempDir()
+	svc, err := newTaskServiceWithDir(dir)
+	if err != nil {
+		t.Fatalf("init service: %v", err)
+	}
+
+	cronTask, err := svc.CreateTask(CreateTaskInput{
+		Name:          "Nightly Backup",
+		Runtime:       RuntimeShell,
+		ScriptContent: "#!/bin/sh\necho ran\n",
+		ScheduleKind:  "cron",
+		CronExpr:      "0 3 * * *",
+	})
+	if err != nil {
+		t.Fatalf("create cron task: %v", err)
+	}
+	cronTask, err = svc.SetTaskActive(cronTask.ID, true)
+	if err != nil {
+		t.Fatalf("activate cron task: %v", err)
+	}
+
+	intervalTask, err := svc.CreateTask(CreateTaskInput{
+		Name:          "Polling Check",
+		Runtime:       RuntimeShell,
+		ScriptContent: "#!/bin/sh\necho ran\n",
+		ScheduleKind:  "interval",
+		EverySeconds:  300,
+	})
+	if err != nil {
+		t.Fatalf("create interval task: %v", err)
+	}
+	intervalTask, err = svc.SetTaskActive(intervalTask.ID, true)
+	if err != nil {
+		t.Fatalf("activate interval task: %v", err)
+	}
+
+	oncePast := time.Now().Add(-2 * time.Hour).UTC().Truncate(time.Second)
+	onceTask, err := svc.CreateTask(CreateTaskInput{
+		Name:          "One-Shot Job",
+		Runtime:       RuntimeShell,
+		ScriptContent: "#!/bin/sh\necho ran\n",
+		ScheduleKind:  "once",
+		StartAt:       oncePast.Format(time.RFC3339),
+	})
+	if err != nil {
+		t.Fatalf("create once task: %v", err)
+	}
+	onceTask, err = svc.SetTaskActive(onceTask.ID, true)
+	if err != nil {
+		t.Fatalf("activate once task: %v", err)
+	}
+
+	// Simulate overdue next_run_at values persisted before a reboot.
+	ctx := context.Background()
+	staleTime := time.Now().Add(-3 * time.Hour)
+	cronTask.NextRunAt = staleTime
+	intervalTask.NextRunAt = staleTime
+	onceTask.NextRunAt = staleTime
+	for _, tk := range []Task{cronTask, intervalTask, onceTask} {
+		if err := svc.store.SaveTaskState(ctx, tk); err != nil {
+			t.Fatalf("save stale state for %s: %v", tk.Name, err)
+		}
+	}
+	svc.Shutdown()
+
+	// Reopen as if the Mac rebooted and TaskPod relaunched.
+	svc2, err := newTaskServiceWithDir(dir)
+	if err != nil {
+		t.Fatalf("reopen service: %v", err)
+	}
+	defer svc2.Shutdown()
+
+	now := time.Now()
+	svc2.tickTasks(now)
+
+	gotCron, _ := svc2.GetTask(cronTask.ID)
+	if gotCron.Status != StatusActive || !gotCron.NextRunAt.After(now) || gotCron.IsRunning || gotCron.RunCount != 0 {
+		t.Fatalf("cron task should fast-forward without running on restart: %+v", gotCron)
+	}
+
+	gotInterval, _ := svc2.GetTask(intervalTask.ID)
+	if gotInterval.Status != StatusActive || !gotInterval.NextRunAt.After(now) || gotInterval.IsRunning || gotInterval.RunCount != 0 {
+		t.Fatalf("interval task should fast-forward without running on restart: %+v", gotInterval)
+	}
+
+	gotOnce, _ := svc2.GetTask(onceTask.ID)
+	if gotOnce.Status != StatusPaused || !gotOnce.NextRunAt.IsZero() || gotOnce.IsRunning || gotOnce.RunCount != 0 {
+		t.Fatalf("overdue once task should pause without running on restart: %+v", gotOnce)
+	}
+}
+
+func TestTickTasksSkipsSleepWakeMisfireButRunsWithinGraceWindow(t *testing.T) {
+	dir := t.TempDir()
+	svc, err := newTaskServiceWithDir(dir)
+	if err != nil {
+		t.Fatalf("init service: %v", err)
+	}
+	defer svc.Shutdown()
+
+	// 1. Overdue beyond grace window (e.g. Mac slept across 03:00 and woke hours later) -> skip.
+	sleptTask, err := svc.CreateTask(CreateTaskInput{
+		Name:          "Slept Cron",
+		Runtime:       RuntimeShell,
+		ScriptContent: "#!/bin/sh\necho slept\n",
+		ScheduleKind:  "cron",
+		CronExpr:      "0 3 * * *",
+	})
+	if err != nil {
+		t.Fatalf("create slept task: %v", err)
+	}
+	sleptTask, err = svc.SetTaskActive(sleptTask.ID, true)
+	if err != nil {
+		t.Fatalf("activate slept task: %v", err)
+	}
+
+	now := time.Now()
+	svc.mu.Lock()
+	st := svc.tasks[sleptTask.ID]
+	st.NextRunAt = now.Add(-(misfireGraceWindow + 30*time.Second))
+	svc.tasks[sleptTask.ID] = st
+	svc.mu.Unlock()
+
+	svc.tickTasks(now)
+
+	gotSlept, _ := svc.GetTask(sleptTask.ID)
+	if gotSlept.IsRunning || gotSlept.RunCount != 0 || !gotSlept.NextRunAt.After(now) {
+		t.Fatalf("misfired task past grace window should skip and advance: %+v", gotSlept)
+	}
+
+	// 2. Due within grace window (e.g. 2 seconds jitter) -> execute normally.
+	dueTask, err := svc.CreateTask(CreateTaskInput{
+		Name:          "On-Time Task",
+		Runtime:       RuntimeShell,
+		ScriptContent: "#!/bin/sh\necho ontime\n",
+		ScheduleKind:  "interval",
+		EverySeconds:  60,
+	})
+	if err != nil {
+		t.Fatalf("create due task: %v", err)
+	}
+	dueTask, err = svc.SetTaskActive(dueTask.ID, true)
+	if err != nil {
+		t.Fatalf("activate due task: %v", err)
+	}
+
+	svc.mu.Lock()
+	dt := svc.tasks[dueTask.ID]
+	dt.NextRunAt = now.Add(-2 * time.Second)
+	svc.tasks[dueTask.ID] = dt
+	svc.mu.Unlock()
+
+	svc.tickTasks(now)
+
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		cur, _ := svc.GetTask(dueTask.ID)
+		if cur.RunCount >= 1 && !cur.IsRunning {
+			if cur.LastSummary != "ontime" {
+				t.Fatalf("unexpected summary: %q", cur.LastSummary)
+			}
+			return
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	t.Fatal("expected task within grace window to execute")
+}

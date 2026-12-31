@@ -18,6 +18,8 @@ import (
 	"time"
 )
 
+const misfireGraceWindow = time.Minute
+
 // TaskService is the core backend service bound to the Svelte UI via MyGo.
 type TaskService struct {
 	mu              sync.Mutex
@@ -86,9 +88,17 @@ func newTaskServiceWithDir(dataDir string) (*TaskService, error) {
 	tasks := make(map[string]Task, len(storedTasks))
 	now := time.Now()
 	for _, t := range storedTasks {
-		if t.Status == StatusActive && t.Schedule.Kind != "manual" && t.NextRunAt.IsZero() {
-			t.NextRunAt = nextRun(t, now)
-			_ = store.SaveTaskState(ctx, t)
+		if t.Status == StatusActive && t.Schedule.Kind != "manual" {
+			if t.NextRunAt.IsZero() {
+				t.NextRunAt = nextRun(t, now)
+				_ = store.SaveTaskState(ctx, t)
+			} else if !t.NextRunAt.After(now) {
+				if skipMissedRun(&t, now) {
+					_ = store.SaveTask(ctx, t)
+				} else {
+					_ = store.SaveTaskState(ctx, t)
+				}
+			}
 		}
 		tasks[t.ID] = t
 	}
@@ -1112,8 +1122,14 @@ func (s *TaskService) DownloadAndInstallUpdate() error {
 }
 
 func (s *TaskService) tickTasks(now time.Time) {
+	type persistedSkip struct {
+		task          Task
+		statusChanged bool
+	}
+
 	s.mu.Lock()
 	var due []Task
+	var skipped []persistedSkip
 	for id, t := range s.tasks {
 		if t.Status != StatusActive || t.Schedule.Kind == "manual" || s.running[id] {
 			continue
@@ -1121,21 +1137,54 @@ func (s *TaskService) tickTasks(now time.Time) {
 		if t.NextRunAt.IsZero() {
 			t.NextRunAt = nextRun(t, now)
 			s.tasks[id] = t
+			skipped = append(skipped, persistedSkip{task: t})
 			continue
 		}
 		if !t.NextRunAt.After(now) {
+			if now.Sub(t.NextRunAt) > misfireGraceWindow {
+				statusChanged := skipMissedRun(&t, now)
+				s.tasks[id] = t
+				skipped = append(skipped, persistedSkip{task: t, statusChanged: statusChanged})
+				continue
+			}
 			s.running[id] = true
 			due = append(due, t)
 		}
 	}
 	s.mu.Unlock()
 
-	if len(due) > 0 {
+	if len(skipped) > 0 {
+		ctx := context.Background()
+		for _, item := range skipped {
+			var err error
+			if item.statusChanged {
+				err = s.store.SaveTask(ctx, item.task)
+			} else {
+				err = s.store.SaveTaskState(ctx, item.task)
+			}
+			if err != nil {
+				log.Printf("save skipped task %s: %v", item.task.ID, err)
+			}
+		}
+	}
+	if len(due) > 0 || len(skipped) > 0 {
 		s.emitStateChange()
 	}
 	for _, t := range due {
 		go s.execute(t, false)
 	}
+}
+
+// skipMissedRun advances an overdue schedule past now without catching up.
+// It returns true when the task status itself changed (and requires SaveTask).
+func skipMissedRun(task *Task, now time.Time) bool {
+	if task.Schedule.Kind == "once" {
+		task.Status = StatusPaused
+		task.NextRunAt = time.Time{}
+		return true
+	}
+	task.NextRunAt = nextRun(*task, now)
+	return false
 }
 
 func (s *TaskService) execute(task Task, manual bool) {

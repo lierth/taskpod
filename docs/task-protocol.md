@@ -1,20 +1,20 @@
 # Task Format & Execution Protocol
 
-TaskPod executes **Shell**, **Python**, and **Binary** tasks locally with isolated working directories, process-group timeout cleanup, secret redaction, and persistent SQLite logs.
+TaskPod runs **Shell**, **Python**, and **Binary** tasks with isolated working directories, process-group timeout cleanup, secret redaction, and SQLite run history.
 
 ## Package Layout
 
-A task can be created inline, linked to a local executable path, imported from a single file, or imported as a directory / `.zip` package:
+Tasks can be created inline, linked to a local executable path, imported from a single file, or imported as a directory / `.zip` package:
 
 ```text
 my-task/
-├── manifest.json   # Task metadata and defaults
+├── manifest.json   # Metadata and default settings
 ├── run.sh          # Entry script or binary (run.py, tool, etc.)
-├── README.md       # Optional documentation shown in the task drawer
+├── README.md       # Optional notes shown in the task drawer
 └── .venv/          # Optional Python virtualenv (auto-detected, excluded from export)
 ```
 
-### `manifest.json` (Schema v2)
+### `manifest.json`
 
 ```json
 {
@@ -36,39 +36,39 @@ my-task/
 }
 ```
 
-- `runtime`: `shell` | `python` | `binary` (legacy `executable` from Event Monitor v1 packages is normalized to `binary`).
+- `runtime`: `shell` | `python` | `binary`
 - `output_mode`:
-  - `auto` (default): parses `stdout` as structured protocol JSON when valid; otherwise treats exit code `0` as `success`.
-  - `plain`: pure exit-code mode (`0` = `success`, non-zero = `error`); the last non-empty line of `stdout` becomes the run summary.
-  - `protocol`: strict JSON protocol mode (automatically used for legacy `schema_version: 1` packages).
+  - `auto` (default): parses `stdout` as JSON protocol when valid; otherwise uses exit code `0` = `success`.
+  - `plain`: exit-code mode (`0` = `success`, non-zero = `error`); the last non-empty `stdout` line becomes the summary.
+  - `protocol`: strict JSON protocol mode.
 - `default_schedule.kind`: `cron` (`cron_expr`), `interval` (`every_seconds`), `once` (`start_at` RFC3339), or `manual`.
 - `default_notify_events`: any subset of `failure`, `success`, `matched`, `output_change`.
 
 ## Runtime Resolution
 
-TaskPod augments `PATH` automatically for macOS GUI launches (`/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`, plus user-configured `extraPath`).
+TaskPod augments `PATH` for macOS GUI launches (`/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`, `~/.cargo/bin`, plus `extraPath`).
 
-- **Shell (`shell`)**: uses custom `interpreter` -> script `#!` shebang -> global `defaultShell` (`/bin/zsh`) -> `/bin/sh`.
-- **Python (`python`)**: uses custom `interpreter` (supports multi-word commands such as `uv run`) -> package `.venv/bin/python` -> global `defaultPython` -> `python3` in augmented `PATH`. Sets `PYTHONUNBUFFERED=1`.
-- **Binary (`binary`)**: executes the entry file or linked path directly with configured `args`.
+| Runtime | Resolution Order |
+| --- | --- |
+| **Shell (`shell`)** | Custom `interpreter` → script `#!` shebang → global `defaultShell` (`/bin/zsh`) → `/bin/sh` |
+| **Python (`python`)** | Custom `interpreter` (supports multi-word commands like `uv run`) → package `.venv/bin/python` → global `defaultPython` → `python3` in augmented `PATH` (`PYTHONUNBUFFERED=1`) |
+| **Binary (`binary`)** | Executes the entry file or linked path directly with configured `args` |
 
 ## Environment Variables
 
 Every run receives:
 
 - `TASKPOD_TASK_ID`, `TASKPOD_TASK_NAME`, `TASKPOD_RUN_ID`, `TASKPOD_TASK_DIR`
-- `EVENT_MONITOR_EVENT_ID`, `EVENT_MONITOR_RUN_ID` (legacy compatibility aliases)
 - Proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`) according to app proxy settings
-- User-defined task environment variables (variables marked secret are redacted from logs and notifications)
+- User-defined task environment variables (secret variables are masked as `***` in logs and alerts)
 
 ## Structured JSON Protocol (Optional)
 
-When `output_mode` is `auto` or `protocol`, TaskPod writes a JSON payload to `stdin`:
+In `auto` or `protocol` mode, TaskPod writes JSON to `stdin`:
 
 ```json
 {
   "task_id": "a1b2c3d4",
-  "event_id": "a1b2c3d4",
   "run_id": "f9e8d7c6",
   "now": "2026-12-17T08:00:00Z",
   "previous_state": {},
@@ -76,7 +76,7 @@ When `output_mode` is `auto` or `protocol`, TaskPod writes a JSON payload to `st
 }
 ```
 
-A protocol script prints a single JSON object to `stdout`:
+Print a single JSON object to `stdout` (`status` must be `matched` or `not_matched`):
 
 ```json
 {
@@ -90,19 +90,20 @@ A protocol script prints a single JSON object to `stdout`:
 
 ## Scheduling
 
-- **`cron`**: Standard 5-field expressions (`minute hour dom month dow`) supporting ranges, steps, lists, month/weekday names, and `@hourly` / `@daily` / `@weekly` / `@monthly` macros.
+- **`cron`**: Standard 5-field expressions (`minute hour dom month dow`) supporting ranges, steps, lists, month/weekday names, and `@hourly` / `@daily` / `@weekly` / `@monthly` / `@yearly`.
 - **`interval`**: Fixed interval in seconds (`>= 1`).
 - **`once`**: Single execution at an RFC3339 timestamp (or immediately when empty).
-- **`manual`**: On-demand execution only (from the main window or menu bar).
+- **`manual`**: On-demand execution only.
+- **Misfire handling**: Overdue schedules missed while TaskPod was stopped (e.g. reboot) or asleep beyond a 60-second grace window are skipped rather than caught up immediately — `cron` and `interval` tasks advance to their next future slot, and overdue `once` tasks pause.
 
-## Notification Channels & Payloads
+## Notifications
 
-Each task can trigger notifications on any combination of `failure`, `success`, `matched`, and `output_change`, across **Telegram**, **Bark**, **Webhook**, and **Email (SMTP)** (plus macOS native notifications).
+Trigger any combination of `failure`, `success`, `matched`, and `output_change` across:
 
-- **Telegram**: Supports customizable message templates with `{{task}}`, `{{trigger}}`, `{{status}}`, `{{summary}}`, `{{error}}`, `{{time}}`, `{{url}}`, and `{{urlLine}}`.
-- **Bark**: Sends push notifications with configurable server URL, group, level (`active` / `timeSensitive` / `passive`), and click URL.
-- **Email (SMTP)**: Supports **SSL/TLS (465)**, **STARTTLS (587)**, and **plain (25)** modes, multiple comma-separated recipients, UTF-8 headers/body, and automatic password redaction in logs.
-- **Webhook**: Sends an HTTP `POST` (`Content-Type: application/json`, optional `X-TaskPod-Secret` header, and optional custom headers):
+- **Telegram**: Custom templates using `{{task}}`, `{{trigger}}`, `{{status}}`, `{{summary}}`, `{{error}}`, `{{time}}`, `{{url}}`, `{{urlLine}}`.
+- **Bark**: Configurable server URL, group, level (`active` / `timeSensitive` / `passive`), and click URL.
+- **Email (SMTP)**: SSL/TLS (`465`), STARTTLS (`587`), or plain (`25`), comma-separated recipients, UTF-8 headers/body.
+- **Webhook**: HTTP `POST` (`Content-Type: application/json`, optional `X-TaskPod-Secret` and custom headers):
 
 ```json
 {
@@ -121,8 +122,8 @@ Each task can trigger notifications on any combination of `failure`, `success`, 
 }
 ```
 
-## Proxy Behavior
+## Proxy Modes
 
-- **Follow System (`system`)**: Inspects the active macOS system proxy (`CFNetwork` / `scutil --proxy`) and environment variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`), displays active HTTP/HTTPS/SOCKS5/PAC proxies in Settings, and propagates them to child task processes.
-- **Direct (`off`)**: Strips proxy environment variables and connects directly.
-- **Custom (`custom`)**: Routes HTTP notifications, update checks, and child task proxy env vars through the configured HTTP/HTTPS/SOCKS5 proxy URL.
+- **`system`**: Detects active macOS system proxy (`scutil --proxy`) and proxy env vars, propagating them to notifications and child tasks.
+- **`off`**: Strips proxy env vars and connects directly.
+- **`custom`**: Routes notifications, update checks, and child tasks through the configured HTTP/HTTPS/SOCKS5 proxy URL.
