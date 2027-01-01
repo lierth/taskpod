@@ -1,6 +1,10 @@
 <script lang="ts">
   import { createEventDispatcher, onMount } from "svelte";
   import Icons from "./Icons.svelte";
+  import CheckToggle from "./components/CheckToggle.svelte";
+  import DateTimeField from "./components/DateTimeField.svelte";
+  import NumberStepper from "./components/NumberStepper.svelte";
+  import SelectMenu from "./components/SelectMenu.svelte";
   import {
     TaskService,
     events as appEvents,
@@ -11,9 +15,10 @@
     type Task,
     type TestTaskResult,
   } from "./mygo";
-  import { focusTrap, formatError, handleEditorTab } from "./ui";
+  import { copyText, focusTrap, formatError, handleEditorTab, tooltip } from "./ui";
 
   export let task: Task;
+  export let initialTab: "config" | "script" | "runs" | "deliveries" = "config";
   export let settings: AppSettings | null = null;
 
   interface EnvRow extends EnvVar {
@@ -51,7 +56,44 @@
     { id: "output_change", label: "输出变化" },
   ] as const;
 
-  let tab: "config" | "script" | "runs" | "deliveries" = "config";
+  const ON_ERROR_OPTIONS = [
+    { value: "continue", label: "继续调度" },
+    { value: "retry", label: "立即重试" },
+    { value: "pause", label: "连续失败暂停" },
+  ];
+
+  const NOTIFY_POLICY_OPTIONS = [
+    { value: "first_match", label: "首次命中" },
+    { value: "on_change", label: "内容变化" },
+    { value: "every_match", label: "每次命中" },
+  ];
+
+  const ON_MATCH_OPTIONS = [
+    { value: "stop", label: "停止调度" },
+    { value: "continue", label: "继续调度" },
+  ];
+
+  const OUTPUT_MODE_OPTIONS = [
+    { value: "auto", label: "自动" },
+    { value: "plain", label: "普通退出码" },
+    { value: "protocol", label: "JSON 协议" },
+  ];
+
+  $: runtimeOptions =
+    task.runtime === "binary"
+      ? [
+          { value: "shell", label: "Shell" },
+          { value: "python", label: "Python" },
+          { value: "binary", label: "二进制" },
+        ]
+      : [
+          { value: "shell", label: "Shell" },
+          { value: "python", label: "Python" },
+        ];
+
+  let tab: "config" | "script" | "runs" | "deliveries" = initialTab;
+  let copiedKey = "";
+  let copiedTimer: ReturnType<typeof setTimeout> | null = null;
   let showAdvanced = false;
   let confirmDiscard = false;
   let saving = false;
@@ -118,6 +160,7 @@
 
   $: if (task && task.id !== loadedId) {
     loadedId = task.id;
+    tab = initialTab === "script" && task.runtime === "binary" ? "config" : initialTab;
     syncFormFromTask(task);
     testResult = null;
     feedback = "";
@@ -264,8 +307,18 @@
       window.removeEventListener("keydown", onKey);
       if (cronTimer) clearTimeout(cronTimer);
       if (feedbackTimer) clearTimeout(feedbackTimer);
+      if (copiedTimer) clearTimeout(copiedTimer);
     };
   });
+
+  async function copyValue(key: string, text: string) {
+    if (!(await copyText(text))) return;
+    copiedKey = key;
+    if (copiedTimer) clearTimeout(copiedTimer);
+    copiedTimer = setTimeout(() => {
+      if (copiedKey === key) copiedKey = "";
+    }, 1500);
+  }
 
   function formatArgsLine(args: string[]): string {
     return args.map((a) => (/[\s"']/.test(a) ? JSON.stringify(a) : a)).join(" ");
@@ -672,11 +725,19 @@
     <div class="pane-header">
       <div class="pane-header-title">
         <h2>{task.name}</h2>
-        <div class="pane-subtitle mono" title={task.externalPath ? task.scriptPath : task.fileName}>
+        <div
+          class="pane-subtitle mono"
+          use:tooltip={task.externalPath ? task.scriptPath : task.fileName}
+        >
           {task.externalPath ? task.scriptPath : task.fileName} · {task.runtime}{#if task.version} · v{task.version}{/if}
         </div>
       </div>
-      <button class="icon-button" title="关闭 (Esc)" aria-label="关闭" on:click={requestClose}>
+      <button
+        class="icon-button"
+        use:tooltip={{ text: "关闭", shortcut: "Esc" }}
+        aria-label="关闭"
+        on:click={requestClose}
+      >
         <Icons name="close" size={16} />
       </button>
     </div>
@@ -723,7 +784,7 @@
       {#if tab === "runs" || tab === "deliveries"}
         <button
           class="icon-button"
-          title="刷新"
+          use:tooltip={"刷新记录"}
           aria-label="刷新记录"
           disabled={loadingHistory}
           on:click={() => loadHistory()}
@@ -751,7 +812,7 @@
         <div class="inline-actions">
           <button
             class="secondary"
-            title="仅试运行，不记录历史也不发通知"
+            use:tooltip={"仅试运行，不记录历史也不发通知"}
             disabled={testing || Boolean(configError)}
             on:click={testScript}
           >
@@ -899,8 +960,8 @@
             </div>
           {:else if kind === "interval"}
             <div class="field">
-              <label for="schedule-interval">间隔（秒）</label>
-              <input id="schedule-interval" type="number" min="1" bind:value={everySeconds} />
+              <label for="schedule-interval">执行间隔</label>
+              <NumberStepper id="schedule-interval" bind:value={everySeconds} min={1} step={10} unit="秒" />
               <div class="preset-row">
                 {#each INTERVAL_PRESETS as preset}
                   <button
@@ -917,27 +978,23 @@
           {:else if kind === "once"}
             <div class="field">
               <label for="schedule-start">执行时间</label>
-              <input id="schedule-start" type="datetime-local" bind:value={startAtLocal} />
+              <DateTimeField id="schedule-start" bind:value={startAtLocal} />
             </div>
           {/if}
 
           <div class={onError === "pause" ? "field-row-3" : "field-row"}>
             <div class="field">
-              <label for="timeout-sec">超时（秒）</label>
-              <input id="timeout-sec" type="number" min="1" bind:value={timeoutSecond} />
+              <label for="timeout-sec">超时</label>
+              <NumberStepper id="timeout-sec" bind:value={timeoutSecond} min={1} step={5} unit="秒" />
             </div>
             <div class="field">
               <label for="on-error">失败时</label>
-              <select id="on-error" bind:value={onError}>
-                <option value="continue">继续调度</option>
-                <option value="retry">立即重试</option>
-                <option value="pause">连续失败暂停</option>
-              </select>
+              <SelectMenu id="on-error" bind:value={onError} options={ON_ERROR_OPTIONS} />
             </div>
             {#if onError === "pause"}
               <div class="field">
                 <label for="err-th">连续次数</label>
-                <input id="err-th" type="number" min="1" bind:value={errorThreshold} />
+                <NumberStepper id="err-th" bind:value={errorThreshold} min={1} max={100} unit="次" />
               </div>
             {/if}
           </div>
@@ -948,24 +1005,32 @@
           <div class="field">
             <div class="trigger-grid">
               {#each NOTIFY_EVENT_OPTIONS as opt}
-                <label class="trigger-chip" class:checked={notifyEvents.includes(opt.id)}>
-                  <input
-                    type="checkbox"
-                    checked={notifyEvents.includes(opt.id)}
-                    on:change={() => toggleNotifyEvent(opt.id)}
-                  />
+                {@const isChecked = notifyEvents.includes(opt.id)}
+                <button
+                  type="button"
+                  role="checkbox"
+                  aria-checked={isChecked}
+                  class="trigger-chip"
+                  class:checked={isChecked}
+                  on:click={() => toggleNotifyEvent(opt.id)}
+                >
+                  <span class="tp-checkbox-box" aria-hidden="true">
+                    {#if isChecked}
+                      <Icons name="check" size={10} />
+                    {/if}
+                  </span>
                   <span>{opt.label}</span>
-                </label>
+                </button>
               {/each}
             </div>
           </div>
 
           <div class="field">
             <div class="check-group">
-              <label class="check-row"><input type="checkbox" bind:checked={notifyTelegram} /> Telegram</label>
-              <label class="check-row"><input type="checkbox" bind:checked={notifyBark} /> Bark</label>
-              <label class="check-row"><input type="checkbox" bind:checked={notifyWebhook} /> Webhook</label>
-              <label class="check-row"><input type="checkbox" bind:checked={notifyEmail} /> 邮箱</label>
+              <CheckToggle bind:checked={notifyTelegram} label="Telegram" />
+              <CheckToggle bind:checked={notifyBark} label="Bark" />
+              <CheckToggle bind:checked={notifyWebhook} label="Webhook" />
+              <CheckToggle bind:checked={notifyEmail} label="邮箱" />
             </div>
           </div>
 
@@ -986,29 +1051,22 @@
           {#if notifyEvents.includes("matched") || outputMode === "protocol"}
             <div class="field-row-3">
               <div class="field">
-                <label for="cooldown">冷却（秒）</label>
-                <input id="cooldown" type="number" min="0" bind:value={notifyCooldownSeconds} />
+                <label for="cooldown">冷却</label>
+                <NumberStepper id="cooldown" bind:value={notifyCooldownSeconds} min={0} step={30} unit="秒" />
               </div>
               <div class="field">
                 <label for="notify-policy">命中去重</label>
-                <select id="notify-policy" bind:value={notifyPolicy}>
-                  <option value="first_match">首次命中</option>
-                  <option value="on_change">内容变化</option>
-                  <option value="every_match">每次命中</option>
-                </select>
+                <SelectMenu id="notify-policy" bind:value={notifyPolicy} options={NOTIFY_POLICY_OPTIONS} />
               </div>
               <div class="field">
                 <label for="on-match">命中后</label>
-                <select id="on-match" bind:value={onMatch}>
-                  <option value="stop">停止调度</option>
-                  <option value="continue">继续调度</option>
-                </select>
+                <SelectMenu id="on-match" bind:value={onMatch} options={ON_MATCH_OPTIONS} />
               </div>
             </div>
           {:else}
             <div class="field">
-              <label for="cooldown">冷却（秒）</label>
-              <input id="cooldown" type="number" min="0" bind:value={notifyCooldownSeconds} />
+              <label for="cooldown">冷却</label>
+              <NumberStepper id="cooldown" bind:value={notifyCooldownSeconds} min={0} step={30} unit="秒" />
             </div>
           {/if}
         </div>
@@ -1036,21 +1094,11 @@
               <div class="field-row">
                 <div class="field">
                   <label for="t-rt">运行时</label>
-                  <select id="t-rt" bind:value={runtime} disabled={task.runtime === "binary"}>
-                    <option value="shell">Shell</option>
-                    <option value="python">Python</option>
-                    {#if task.runtime === "binary"}
-                      <option value="binary">二进制</option>
-                    {/if}
-                  </select>
+                  <SelectMenu id="t-rt" bind:value={runtime} options={runtimeOptions} disabled={task.runtime === "binary"} />
                 </div>
                 <div class="field">
                   <label for="t-mode">输出解析</label>
-                  <select id="t-mode" bind:value={outputMode}>
-                    <option value="auto">自动</option>
-                    <option value="plain">普通退出码</option>
-                    <option value="protocol">JSON 协议</option>
-                  </select>
+                  <SelectMenu id="t-mode" bind:value={outputMode} options={OUTPUT_MODE_OPTIONS} />
                 </div>
               </div>
 
@@ -1093,10 +1141,7 @@
                         {:else}
                           <input type="text" class="mono" aria-label="变量值" bind:value={row.value} placeholder="VALUE" />
                         {/if}
-                        <label class="env-secret-toggle">
-                          <input type="checkbox" bind:checked={row.secret} />
-                          脱敏
-                        </label>
+                        <CheckToggle bind:checked={row.secret} label="脱敏" compact />
                         <button type="button" class="icon-button" aria-label="删除变量" on:click={() => removeEnvRow(row._id)}>
                           <Icons name="close" size={13} />
                         </button>
@@ -1170,6 +1215,17 @@
           </div>
         {:else}
           <div class="field">
+            <div class="script-toolbar">
+              <span class="hint mono">{task.fileName}</span>
+              <button
+                type="button"
+                class="text-button"
+                on:click={() => copyValue("script", scriptText)}
+              >
+                <Icons name={copiedKey === "script" ? "check" : "copy"} size={12} />
+                {copiedKey === "script" ? "已复制" : "复制代码"}
+              </button>
+            </div>
             <textarea
               class="script-editor tall mono"
               aria-label="脚本代码"
@@ -1193,7 +1249,8 @@
                   <div class="record-title">
                     <span class="status-mark {b.cls}"><Icons name={b.icon} size={12} /></span>
                     <span>{b.label}</span>
-                    <span class="record-meta num">退出码 {r.exitCode} · {r.durationMs}ms</span>
+                    <span class="exit-pill num" class:err={r.exitCode !== 0}>exit {r.exitCode}</span>
+                    <span class="record-meta num">{r.durationMs}ms</span>
                   </div>
                   <span class="record-meta num">{formatTime(r.startedAt)}</span>
                 </div>
@@ -1210,8 +1267,22 @@
                     </button>
                   </div>
                   {#if openLogIds[r.id]}
-                    <div class="code-box selectable">
-                      {loadingLogId === r.id ? "加载中…" : runLogs[r.id] || "(空日志)"}
+                    <div class="code-box-wrap">
+                      <div class="code-box selectable">
+                        {loadingLogId === r.id ? "加载中…" : runLogs[r.id] || "(空日志)"}
+                      </div>
+                      {#if runLogs[r.id]}
+                        <button
+                          type="button"
+                          class="code-copy-btn"
+                          class:copied={copiedKey === `log-${r.id}`}
+                          aria-label="复制日志"
+                          use:tooltip={copiedKey === `log-${r.id}` ? "已复制" : "复制日志"}
+                          on:click={() => copyValue(`log-${r.id}`, runLogs[r.id])}
+                        >
+                          <Icons name={copiedKey === `log-${r.id}` ? "check" : "copy"} size={12} />
+                        </button>
+                      {/if}
                     </div>
                   {/if}
                 {/if}

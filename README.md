@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="resources/icon.png" alt="TaskPod" width="72" />
+<img src="resources/icon.png" alt="TaskPod" width="84" />
 
 <h1>TaskPod</h1>
 

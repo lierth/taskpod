@@ -2,7 +2,7 @@
   import { createEventDispatcher, onDestroy, onMount } from "svelte";
   import Icons from "./Icons.svelte";
   import { TaskService, type UpdateInfo, type UpdateProgress } from "./mygo";
-  import { focusTrap, formatError } from "./ui";
+  import { focusTrap, formatError, tooltip } from "./ui";
 
   export let initialInfo: UpdateInfo | null = null;
   export let autoCheck = true;
@@ -137,7 +137,7 @@
       </div>
       <button
         class="icon-button"
-        title="关闭 (Esc)"
+        use:tooltip={{ text: "关闭", shortcut: "Esc" }}
         aria-label="关闭"
         disabled={installing}
         on:click={() => dispatch("close")}

@@ -54,9 +54,9 @@ export function showLogin(message = ""): void {
 
   const brand = document.createElement("div");
   brand.className = "web-login-brand";
-  brand.innerHTML = `<svg width="20" height="20" viewBox="0 0 44 44" fill="none" aria-hidden="true"><path stroke="currentColor" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round" d="M 24.5 10 H 16 A 8 8 0 0 0 8 18 V 28 A 8 8 0 0 0 16 36 H 26 A 8 8 0 0 0 34 28 V 19.5"/><path fill="currentColor" d="M 18.6 17.5 A 1.5 1.5 0 0 0 16.3 18.8 V 27.2 A 1.5 1.5 0 0 0 18.6 28.5 L 25.9 24.3 A 1.5 1.5 0 0 0 25.9 21.7 L 18.6 17.5 Z"/><circle fill="currentColor" cx="33.2" cy="10.8" r="4.3"/></svg>`;
+  brand.innerHTML = `<svg width="20" height="20" viewBox="0 0 44 44" fill="none" aria-hidden="true"><path fill="currentColor" fill-rule="evenodd" clip-rule="evenodd" d="M 10.5 6 H 33.5 A 4.5 4.5 0 0 1 38 10.5 V 12 A 4.5 4.5 0 0 1 33.5 16.5 H 10.5 A 4.5 4.5 0 0 1 6 12 V 10.5 A 4.5 4.5 0 0 1 10.5 6 Z M 10.5 20 H 12 A 4.5 4.5 0 0 1 16.5 24.5 V 33.5 A 4.5 4.5 0 0 1 12 38 H 10.5 A 4.5 4.5 0 0 1 6 33.5 V 24.5 A 4.5 4.5 0 0 1 10.5 20 Z M 29 20 A 9 9 0 1 0 29 38 A 9 9 0 1 0 29 20 Z M 29 25 A 4 4 0 1 1 29 33 A 4 4 0 1 1 29 25 Z"/></svg>`;
   const title = document.createElement("h1");
-  title.textContent = "TaskPod";
+  title.textContent = "taskpod";
   brand.append(title);
 
   const label = document.createElement("label");

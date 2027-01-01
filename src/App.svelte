@@ -5,6 +5,7 @@
   import SettingsDialog from "./SettingsDialog.svelte";
   import TaskDrawer from "./TaskDrawer.svelte";
   import UpdateDialog from "./UpdateDialog.svelte";
+  import ContextMenu, { type ContextMenuItem } from "./components/ContextMenu.svelte";
   import {
     TaskService,
     events as appEvents,
@@ -13,7 +14,7 @@
     type TraySummary,
     type UpdateInfo,
   } from "./mygo";
-  import { focusTrap, formatError, shortcutHint } from "./ui";
+  import { copyText, focusTrap, formatError, shortcutHint, tooltip } from "./ui";
 
   const webMode = typeof window !== "undefined" && window.__TASKPOD_WEB__ === true;
 
@@ -38,9 +39,18 @@
   let settings: AppSettings | null = null;
   let view: "active" | "archived" = "active";
   let statusFilter: "all" | "active" | "running" | "matched" | "error" = "all";
+  let runtimeFilter: "all" | "shell" | "python" | "binary" = "all";
   let searchQuery = "";
   let searchInput: HTMLInputElement | null = null;
   let selectedId: string | null = null;
+  let drawerInitialTab: "config" | "script" | "runs" | "deliveries" = "config";
+  let focusedIndex = -1;
+
+  // Row context menu state
+  let ctxOpen = false;
+  let ctxX = 0;
+  let ctxY = 0;
+  let ctxTask: Task | null = null;
 
   let showSettings = false;
   let settingsTab: "notify" | "proxy" | "general" = "general";
@@ -63,6 +73,7 @@
   let batchBusy = false;
 
   let refreshInFlight = false;
+  let manualRefreshing = false;
   let refreshQueued = false;
   let pollErrorShown = false;
   let lastRevision = 0;
@@ -74,6 +85,7 @@
   $: archivedTasks = tasks.filter((t) => t.status === "archived");
   $: viewTasks = view === "archived" ? archivedTasks : activeTasks;
   $: selected = selectedId ? tasks.find((t) => t.id === selectedId) ?? null : null;
+  $: distinctRuntimes = Array.from(new Set(viewTasks.map((t) => t.runtime || "shell")));
 
   $: visibleTasks = viewTasks.filter((task) => {
     if (view === "active" && statusFilter !== "all") {
@@ -90,6 +102,9 @@
         return false;
       }
     }
+    if (runtimeFilter !== "all" && (task.runtime || "shell") !== runtimeFilter) {
+      return false;
+    }
     const q = searchQuery.trim().toLowerCase();
     if (!q) return true;
     return (
@@ -101,6 +116,12 @@
       (task.lastError || "").toLowerCase().includes(q)
     );
   });
+
+  $: if (focusedIndex >= visibleTasks.length) {
+    focusedIndex = visibleTasks.length - 1;
+  }
+
+  $: ctxItems = buildContextItems(ctxTask);
 
   function applyTheme(theme: string) {
     const root = document.documentElement;
@@ -165,7 +186,9 @@
       const tag = (e.target as HTMLElement | null)?.tagName;
       const editing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
       if (e.key === "Escape") {
-        if (pendingDelete && !deleting) {
+        if (ctxOpen) {
+          ctxOpen = false;
+        } else if (pendingDelete && !deleting) {
           pendingDelete = null;
         } else if (showCreateModal) {
           closeCreateModal();
@@ -175,15 +198,43 @@
           settingsRef ? settingsRef.requestClose() : closeSettings();
         } else if (selectedId) {
           drawerRef ? drawerRef.requestClose() : (selectedId = null);
+        } else if (focusedIndex >= 0) {
+          focusedIndex = -1;
         }
         return;
       }
-      if (e.key === "/" && !editing && !showCreateModal && !showSettings && !showUpdateDialog && !selectedId && !pendingDelete) {
+      const overlayOpen = Boolean(showCreateModal || showSettings || showUpdateDialog || selectedId || pendingDelete || ctxOpen);
+      if (e.key === "/" && !editing && !overlayOpen) {
         if (searchInput) {
           e.preventDefault();
           searchInput.focus();
         }
         return;
+      }
+      if (!editing && !overlayOpen && !e.metaKey && !e.ctrlKey && !e.altKey && visibleTasks.length > 0) {
+        if (e.key === "ArrowDown" || e.key === "j") {
+          e.preventDefault();
+          focusedIndex = focusedIndex < 0 ? 0 : Math.min(visibleTasks.length - 1, focusedIndex + 1);
+          return;
+        }
+        if (e.key === "ArrowUp" || e.key === "k") {
+          e.preventDefault();
+          focusedIndex = focusedIndex <= 0 ? 0 : focusedIndex - 1;
+          return;
+        }
+        if (e.key === "Enter" && focusedIndex >= 0 && visibleTasks[focusedIndex]) {
+          e.preventDefault();
+          openTask(visibleTasks[focusedIndex], "config");
+          return;
+        }
+        if (e.key === " " && focusedIndex >= 0 && visibleTasks[focusedIndex]) {
+          const target = visibleTasks[focusedIndex];
+          if (view === "active" && target.schedule.kind !== "manual") {
+            e.preventDefault();
+            void toggle(target);
+            return;
+          }
+        }
       }
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey) {
         const k = e.key.toLowerCase();
@@ -241,6 +292,7 @@
       return;
     }
     refreshInFlight = true;
+    if (manual) manualRefreshing = true;
     try {
       const dash = await TaskService.getDashboard();
       if (manual || dash.revision !== lastRevision) {
@@ -260,10 +312,101 @@
       }
     } finally {
       refreshInFlight = false;
+      manualRefreshing = false;
       if (refreshQueued) {
         refreshQueued = false;
         void refresh(false);
       }
+    }
+  }
+
+  function openTask(task: Task, tab: "config" | "script" | "runs" | "deliveries" = "config") {
+    drawerInitialTab = tab === "script" && task.runtime === "binary" ? "config" : tab;
+    selectedId = task.id;
+  }
+
+  function openRowMenu(task: Task, x: number, y: number) {
+    ctxTask = task;
+    ctxX = x;
+    ctxY = y;
+    ctxOpen = true;
+  }
+
+  function openRowMenuFromButton(e: MouseEvent, task: Task) {
+    e.stopPropagation();
+    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    openRowMenu(task, rect.right - 188, rect.bottom + 4);
+  }
+
+  function buildContextItems(task: Task | null): ContextMenuItem[] {
+    if (!task) return [];
+    if (task.status === "archived") {
+      return [
+        { id: "runs", label: "查看运行记录", icon: "file-text" },
+        { id: "restore", label: "恢复任务", icon: "rotate-ccw" },
+        { id: "sep-1", separator: true },
+        { id: "delete", label: "永久删除…", icon: "trash", danger: true },
+      ];
+    }
+    const items: ContextMenuItem[] = [
+      { id: "run", label: task.isRunning ? "正在运行…" : "立即运行", icon: "play", disabled: task.isRunning },
+    ];
+    if (task.schedule.kind !== "manual") {
+      items.push({
+        id: "toggle",
+        label: task.status === "active" ? "暂停定时" : "启用定时",
+        icon: task.status === "active" ? "pause-bars" : "play",
+      });
+    }
+    items.push({ id: "sep-1", separator: true });
+    if (task.runtime !== "binary") {
+      items.push({ id: "script", label: "编辑脚本", icon: "code" });
+    }
+    items.push({ id: "runs", label: "运行记录", icon: "file-text" });
+    if (task.lastSummary || task.lastError) {
+      items.push({ id: "copy", label: "复制最新结果", icon: "copy" });
+    }
+    if (!webMode) {
+      items.push({ id: "folder", label: "在访达中显示", icon: "folder" });
+    }
+    items.push({ id: "sep-2", separator: true });
+    items.push({ id: "archive", label: "归档任务", icon: "archive", danger: true });
+    return items;
+  }
+
+  async function handleContextAction(action: string) {
+    const task = ctxTask;
+    if (!task) return;
+    if (action === "run") {
+      await run(task);
+    } else if (action === "toggle") {
+      await toggle(task);
+    } else if (action === "script") {
+      openTask(task, "script");
+    } else if (action === "runs") {
+      openTask(task, "runs");
+    } else if (action === "copy") {
+      const ok = await copyText(formatResultText(task));
+      if (ok) setToast("已复制最新结果");
+    } else if (action === "folder") {
+      try {
+        await TaskService.openTaskFolder(task.id);
+      } catch (err) {
+        setToast(formatError(err), true);
+      }
+    } else if (action === "archive") {
+      try {
+        await TaskService.archiveTask(task.id);
+        if (selectedId === task.id) selectedId = null;
+        setToast(`已归档「${task.name}」`);
+        await refresh(true);
+      } catch (err) {
+        setToast(formatError(err), true);
+      }
+    } else if (action === "restore") {
+      await restore(task);
+    } else if (action === "delete") {
+      pendingDelete = task;
     }
   }
 
@@ -308,6 +451,8 @@
   function switchView(next: "active" | "archived") {
     view = next;
     statusFilter = "all";
+    runtimeFilter = "all";
+    focusedIndex = -1;
   }
 
   function toggleFilter(next: "active" | "running" | "matched" | "error") {
@@ -532,9 +677,9 @@
   <header class="topbar">
     <div class="brand">
       <span class="brand-mark" aria-hidden="true">
-        <Icons name="logo" size={18} />
+        <Icons name="logo" size={19} />
       </span>
-      TaskPod
+      taskpod
     </div>
 
     <nav class="nav" aria-label="主导航">
@@ -552,7 +697,7 @@
       {#if updateInfo?.hasUpdate}
         <button
           class="pill-badge accent update-pill"
-          title="查看更新"
+          use:tooltip={"查看更新"}
           on:click={() => openUpdateDialog(false)}
         >
           <span class="new-dot" aria-hidden="true"></span>
@@ -561,24 +706,25 @@
       {/if}
       <button
         class="icon-button"
-        title={webMode ? "刷新" : `刷新 (${shortcutHint("R")})`}
+        class:icon-spin={manualRefreshing}
+        use:tooltip={webMode ? "刷新" : { text: "刷新", shortcut: shortcutHint("R") }}
         aria-label="刷新"
         on:click={() => refresh(true)}
       >
-        <Icons name="refresh" size={16} />
+        <Icons name="refresh" size={15} />
       </button>
       <button
         class="icon-button"
         class:active={showSettings}
-        title={`设置 (${shortcutHint(",")})`}
+        use:tooltip={{ text: "设置", shortcut: shortcutHint(",") }}
         aria-label="设置"
         on:click={() => openSettings()}
       >
-        <Icons name="settings" size={16} />
+        <Icons name="settings" size={15} />
       </button>
       <button
         class="primary"
-        title={webMode ? "新建任务" : `新建任务 (${shortcutHint("N")})`}
+        use:tooltip={webMode ? "新建任务" : { text: "新建任务", shortcut: shortcutHint("N") }}
         on:click={() => openCreateModal("script")}
       >
         <Icons name="plus" size={14} />
@@ -592,7 +738,11 @@
   {#if view === "active" && activeTasks.length > 0}
     <section class="kpi-grid" aria-label="任务状态统计">
       {#each stats as stat}
-        {@const failed = stat.filter === "error" && summary.errorCount > 0}
+        {@const countVal = summary[stat.count]}
+        {@const failed = stat.filter === "error" && countVal > 0}
+        {@const isActive = stat.filter === "active" && countVal > 0}
+        {@const isRunning = stat.filter === "running" && countVal > 0}
+        {@const isMatched = stat.filter === "matched" && countVal > 0}
         <button
           class="kpi-tile"
           aria-pressed={statusFilter === stat.filter}
@@ -600,10 +750,21 @@
         >
           <span class="kpi-label">
             {stat.label}
-            <span class:err-text={failed}><Icons name={failed ? "x" : stat.icon} size={15} /></span>
+            <span
+              class:err-text={failed}
+              class:kpi-icon-ok={isActive}
+              class:kpi-icon-accent={isRunning || isMatched}
+            >
+              <Icons name={failed ? "x" : stat.icon} size={14} />
+            </span>
           </span>
-          <span class="kpi-value num" class:err-text={failed}>
-            {summary[stat.count]}
+          <span class="kpi-value-row">
+            <span class="kpi-value num" class:err-text={failed}>
+              {countVal}
+            </span>
+            {#if isRunning}
+              <span class="kpi-pulse" aria-hidden="true"></span>
+            {/if}
           </span>
         </button>
       {/each}
@@ -612,34 +773,78 @@
 
   {#if viewTasks.length > 0}
     <section class="control-bar">
-      <div class="search-box">
-        <span class="search-icon" aria-hidden="true">
-          <Icons name="search" size={13} />
-        </span>
-        <input
-          bind:this={searchInput}
-          type="text"
-          bind:value={searchQuery}
-          placeholder="搜索任务或脚本…"
-          aria-label="搜索任务"
-        />
-        {#if searchQuery}
-          <button
-            class="search-clear"
-            aria-label="清空搜索"
-            on:click={() => (searchQuery = "")}
-          >
-            <Icons name="close" size={12} />
-          </button>
+      <div class="control-left">
+        <div class="search-box">
+          <span class="search-icon" aria-hidden="true">
+            <Icons name="search" size={13} />
+          </span>
+          <input
+            bind:this={searchInput}
+            type="text"
+            bind:value={searchQuery}
+            placeholder="搜索任务、脚本或结果…"
+            aria-label="搜索任务"
+          />
+          {#if searchQuery}
+            <button
+              class="search-clear"
+              aria-label="清空搜索"
+              on:click={() => (searchQuery = "")}
+            >
+              <Icons name="close" size={12} />
+            </button>
+          {:else}
+            <span class="search-kbd" aria-hidden="true">/</span>
+          {/if}
+        </div>
+
+        {#if distinctRuntimes.length > 1}
+          <div class="runtime-pills" role="group" aria-label="按运行时筛选">
+            <button
+              type="button"
+              class:active={runtimeFilter === "all"}
+              on:click={() => (runtimeFilter = "all")}
+            >
+              全部
+            </button>
+            {#if distinctRuntimes.includes("shell")}
+              <button
+                type="button"
+                class:active={runtimeFilter === "shell"}
+                on:click={() => (runtimeFilter = "shell")}
+              >
+                SH
+              </button>
+            {/if}
+            {#if distinctRuntimes.includes("python")}
+              <button
+                type="button"
+                class:active={runtimeFilter === "python"}
+                on:click={() => (runtimeFilter = "python")}
+              >
+                PY
+              </button>
+            {/if}
+            {#if distinctRuntimes.includes("binary")}
+              <button
+                type="button"
+                class:active={runtimeFilter === "binary"}
+                on:click={() => (runtimeFilter = "binary")}
+              >
+                BIN
+              </button>
+            {/if}
+          </div>
         {/if}
       </div>
 
       <div class="control-right">
-        {#if (statusFilter !== "all" || searchQuery) && visibleTasks.length > 0}
+        {#if (statusFilter !== "all" || runtimeFilter !== "all" || searchQuery) && visibleTasks.length > 0}
           <button
             class="text-button"
             on:click={() => {
               statusFilter = "all";
+              runtimeFilter = "all";
               searchQuery = "";
             }}
           >
@@ -672,6 +877,7 @@
           class="secondary"
           on:click={() => {
             statusFilter = "all";
+            runtimeFilter = "all";
             searchQuery = "";
           }}
         >
@@ -690,7 +896,7 @@
     </section>
   {:else}
     <section class="card">
-      {#each visibleTasks as task (task.id)}
+      {#each visibleTasks as task, idx (task.id)}
         {@const st = statusInfo(task)}
         {@const rt = runtimeBadge(task.runtime)}
         {@const nextText = formatNextRun(task, clockNow)}
@@ -699,14 +905,19 @@
           class="event-row"
           class:archived-row={view === "archived"}
           class:selected={selectedId === task.id}
+          class:kb-focus={focusedIndex === idx && selectedId !== task.id}
+          on:contextmenu|preventDefault={(e) => openRowMenu(task, e.clientX, e.clientY)}
         >
           <button
             type="button"
             class="event-main"
             aria-label={`查看任务 ${task.name}`}
-            on:click={() => (selectedId = task.id)}
+            on:click={() => {
+              focusedIndex = idx;
+              openTask(task, "config");
+            }}
           >
-            <div class="status-mark {st.cls}" title={st.label}>
+            <div class="status-mark {st.cls}" use:tooltip={st.label}>
               {#if task.isRunning}
                 <Icons name="spinner" size={14} />
               {:else}
@@ -732,7 +943,10 @@
             </div>
 
             <div class="result">
-              <strong class:err-text={task.lastStatus === "error" && Boolean(task.lastError)} title={resultText}>
+              <strong
+                class:err-text={task.lastStatus === "error" && Boolean(task.lastError)}
+                use:tooltip={resultText.length > 26 ? { text: resultText, position: "top" } : null}
+              >
                 {resultText}
               </strong>
               <small class="num">{formatTime(task.lastRunAt)}</small>
@@ -742,14 +956,19 @@
           {#if view === "active"}
             <div class="row-controls">
               <button
-                class="text-button"
+                class="text-button row-run-btn"
                 disabled={task.isRunning}
                 aria-label={`立即运行 ${task.name}`}
-                title="立即运行"
+                use:tooltip={"立即运行"}
                 on:click={() => run(task)}
               >
-                <Icons name="play" size={12} />
-                {task.isRunning ? "运行中" : "运行"}
+                {#if task.isRunning}
+                  <Icons name="spinner" size={12} />
+                  运行中
+                {:else}
+                  <Icons name="play" size={12} />
+                  运行
+                {/if}
               </button>
               {#if task.schedule.kind !== "manual"}
                 <button
@@ -759,6 +978,7 @@
                   class:on={task.status === "active"}
                   aria-label={`${task.status === "active" ? "暂停" : "启用"}定时：${task.name}`}
                   aria-checked={task.status === "active"}
+                  use:tooltip={task.status === "active" ? "暂停定时" : "启用定时"}
                   on:click={() => toggle(task)}
                 >
                   <span></span>
@@ -766,6 +986,15 @@
               {:else}
                 <span class="toggle-placeholder" aria-hidden="true"></span>
               {/if}
+              <button
+                type="button"
+                class="icon-button row-more-btn"
+                aria-label={`更多操作：${task.name}`}
+                use:tooltip={"更多操作"}
+                on:click={(e) => openRowMenuFromButton(e, task)}
+              >
+                <Icons name="more" size={14} />
+              </button>
             </div>
           {:else}
             <div class="row-actions">
@@ -778,6 +1007,15 @@
     </section>
   {/if}
 </main>
+
+<ContextMenu
+  open={ctxOpen}
+  x={ctxX}
+  y={ctxY}
+  items={ctxItems}
+  on:close={() => (ctxOpen = false)}
+  on:select={(e) => handleContextAction(e.detail)}
+/>
 
 {#if message}
   <div
@@ -819,6 +1057,7 @@
   <TaskDrawer
     bind:this={drawerRef}
     task={selected}
+    initialTab={drawerInitialTab}
     {settings}
     on:close={() => (selectedId = null)}
     on:updated={async (e) => {

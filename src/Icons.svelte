@@ -34,6 +34,12 @@
     | "link"
     | "mail"
     | "send"
+    | "copy"
+    | "calendar"
+    | "chevron-left"
+    | "chevron-right"
+    | "minus"
+    | "more"
     | "spinner";
   export let size = 15;
 </script>
@@ -41,17 +47,11 @@
 {#if name === "logo"}
   <svg width={size} height={size} viewBox="0 0 44 44" fill="none" aria-hidden="true">
     <path
-      stroke="currentColor"
-      stroke-width="4.2"
-      stroke-linecap="round"
-      stroke-linejoin="round"
-      d="M 24.5 10 H 16 A 8 8 0 0 0 8 18 V 28 A 8 8 0 0 0 16 36 H 26 A 8 8 0 0 0 34 28 V 19.5"
-    />
-    <path
       fill="currentColor"
-      d="M 18.6 17.5 A 1.5 1.5 0 0 0 16.3 18.8 V 27.2 A 1.5 1.5 0 0 0 18.6 28.5 L 25.9 24.3 A 1.5 1.5 0 0 0 25.9 21.7 L 18.6 17.5 Z"
+      fill-rule="evenodd"
+      clip-rule="evenodd"
+      d="M 10.5 6 H 33.5 A 4.5 4.5 0 0 1 38 10.5 V 12 A 4.5 4.5 0 0 1 33.5 16.5 H 10.5 A 4.5 4.5 0 0 1 6 12 V 10.5 A 4.5 4.5 0 0 1 10.5 6 Z M 10.5 20 H 12 A 4.5 4.5 0 0 1 16.5 24.5 V 33.5 A 4.5 4.5 0 0 1 12 38 H 10.5 A 4.5 4.5 0 0 1 6 33.5 V 24.5 A 4.5 4.5 0 0 1 10.5 20 Z M 29 20 A 9 9 0 1 0 29 38 A 9 9 0 1 0 29 20 Z M 29 25 A 4 4 0 1 1 29 33 A 4 4 0 1 1 29 25 Z"
     />
-    <circle fill="currentColor" cx="33.2" cy="10.8" r="4.3" />
   </svg>
 {:else if name === "refresh"}
   <svg width={size} height={size} viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -332,6 +332,34 @@
   <svg width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
     <path d="M13.8 2.4 7.1 9.1" />
     <path d="M13.8 2.4 9.5 13.6 7.1 9.1 2.4 6.7 13.8 2.4Z" />
+  </svg>
+{:else if name === "copy"}
+  <svg width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <rect x="5.5" y="5.5" width="8" height="8" rx="1.6" />
+    <path d="M10.5 5.5V3.9c0-.8-.6-1.4-1.4-1.4H3.9c-.8 0-1.4.6-1.4 1.4v5.2c0 .8.6 1.4 1.4 1.4h1.6" />
+  </svg>
+{:else if name === "calendar"}
+  <svg width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <rect x="2.2" y="3.2" width="11.6" height="10.6" rx="1.8" />
+    <path d="M5.2 2v2.4M10.8 2v2.4M2.2 6.6h11.6" />
+  </svg>
+{:else if name === "chevron-left"}
+  <svg width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M9.8 4.2L6 8l3.8 3.8" />
+  </svg>
+{:else if name === "chevron-right"}
+  <svg width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M6.2 4.2L10 8l-3.8 3.8" />
+  </svg>
+{:else if name === "minus"}
+  <svg width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+    <path d="M3.5 8h9" />
+  </svg>
+{:else if name === "more"}
+  <svg width={size} height={size} viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+    <circle cx="3.5" cy="8" r="1.2" />
+    <circle cx="8" cy="8" r="1.2" />
+    <circle cx="12.5" cy="8" r="1.2" />
   </svg>
 {:else if name === "spinner"}
   <svg class="spinner-svg" width={size} height={size} viewBox="0 0 16 16" fill="none" aria-hidden="true">

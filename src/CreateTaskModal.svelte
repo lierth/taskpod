@@ -1,6 +1,7 @@
 <script lang="ts">
   import { createEventDispatcher, onDestroy } from "svelte";
   import Icons from "./Icons.svelte";
+  import NumberStepper from "./components/NumberStepper.svelte";
   import { TaskService, type Task } from "./mygo";
   import { focusTrap, formatError, handleEditorTab } from "./ui";
 
@@ -319,8 +320,8 @@ print(f"TaskPod python task finished at {datetime.now().strftime('%H:%M:%S')}")
             </div>
           {:else if scheduleKind === "interval"}
             <div class="field">
-              <label for="new-every">间隔（秒）</label>
-              <input id="new-every" type="number" min="1" bind:value={everySeconds} />
+              <label for="new-every">间隔</label>
+              <NumberStepper id="new-every" bind:value={everySeconds} min={1} step={10} unit="秒" />
             </div>
           {/if}
         </div>
@@ -346,17 +347,23 @@ print(f"TaskPod python task finished at {datetime.now().strftime('%H:%M:%S')}")
             <button type="button" class="text-button" disabled={busy} on:click={() => (pendingFile = null)}>更换</button>
           </div>
         {:else}
-          <div class="import-actions">
-            <button class="primary" disabled={busy} on:click={() => fileInput?.click()}>
-              <Icons name="upload" size={14} />
-              选择文件
-            </button>
-            {#if !webMode}
-              <button class="secondary" disabled={busy} on:click={importDir}>
-                <Icons name="folder" size={14} />
-                选择目录
+          <div class="dropzone-box">
+            <span class="dropzone-icon" aria-hidden="true">
+              <Icons name="upload" size={16} />
+            </span>
+            <p class="hint">拖入或选择 .sh / .py / 可执行程序 / .zip 任务包</p>
+            <div class="import-actions" style="margin-top: 2px;">
+              <button class="primary" disabled={busy} on:click={() => fileInput?.click()}>
+                <Icons name="upload" size={14} />
+                选择文件
               </button>
-            {/if}
+              {#if !webMode}
+                <button class="secondary" disabled={busy} on:click={importDir}>
+                  <Icons name="folder" size={14} />
+                  选择目录
+                </button>
+              {/if}
+            </div>
           </div>
         {/if}
 
@@ -366,8 +373,6 @@ print(f"TaskPod python task finished at {datetime.now().strftime('%H:%M:%S')}")
           class="hidden-input"
           on:change={onFileChange}
         />
-
-        <p class="hint" style="margin-top: 10px;">支持 .sh / .py / 可执行程序 / .zip 任务包，将在本机直接执行。</p>
       {:else}
         <div class="field">
           <label for="bin-path">程序路径</label>
@@ -421,8 +426,8 @@ print(f"TaskPod python task finished at {datetime.now().strftime('%H:%M:%S')}")
             </div>
           {:else if binScheduleKind === "interval"}
             <div class="field">
-              <label for="bin-every">间隔（秒）</label>
-              <input id="bin-every" type="number" min="1" bind:value={binEverySeconds} />
+              <label for="bin-every">间隔</label>
+              <NumberStepper id="bin-every" bind:value={binEverySeconds} min={1} step={10} unit="秒" />
             </div>
           {/if}
         </div>

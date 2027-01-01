@@ -1,8 +1,10 @@
 <script lang="ts">
   import { createEventDispatcher, onMount } from "svelte";
   import Icons from "./Icons.svelte";
+  import NumberStepper from "./components/NumberStepper.svelte";
+  import SelectMenu from "./components/SelectMenu.svelte";
   import { TaskService, type AppSettings, type RuntimeInfo, type SystemProxyInfo } from "./mygo";
-  import { focusTrap, formatError } from "./ui";
+  import { focusTrap, formatError, tooltip } from "./ui";
 
   export let settings: AppSettings;
   export let initialTab: "notify" | "proxy" | "general" = "general";
@@ -41,6 +43,28 @@
     { token: "{{time}}", label: "时间" },
     { token: "{{urlLine}}", label: "链接" },
   ] as const;
+
+  const barkLevelOptions = [
+    { value: "active", label: "默认" },
+    { value: "timeSensitive", label: "时效性" },
+    { value: "passive", label: "静默" },
+  ];
+
+  const tlsModeOptions = [
+    { value: "tls", label: "SSL / TLS", hint: "465" },
+    { value: "starttls", label: "STARTTLS", hint: "587" },
+    { value: "none", label: "无加密", hint: "25" },
+  ];
+
+  function onTlsModeChange(next: string) {
+    if (next === "tls" && (form.emailSmtpPort === 587 || form.emailSmtpPort === 25)) {
+      form.emailSmtpPort = 465;
+    } else if (next === "starttls" && (form.emailSmtpPort === 465 || form.emailSmtpPort === 25)) {
+      form.emailSmtpPort = 587;
+    } else if (next === "none" && (form.emailSmtpPort === 465 || form.emailSmtpPort === 587)) {
+      form.emailSmtpPort = 25;
+    }
+  }
 
   const webMode = typeof window !== "undefined" && window.__TASKPOD_WEB__ === true;
 
@@ -262,7 +286,7 @@
 
     <div class="pane-header">
       <h3>{tabs.find((item) => item.id === tab)?.label}</h3>
-      <button class="icon-button" title="关闭 (Esc)" aria-label="关闭" on:click={requestClose}>
+      <button class="icon-button" use:tooltip={{ text: "关闭", shortcut: "Esc" }} aria-label="关闭" on:click={requestClose}>
         <Icons name="close" size={16} />
       </button>
     </div>
@@ -382,16 +406,16 @@
           <div class="section-label">调度限制</div>
           <div class="field-row-3">
             <div class="field">
-              <label for="def-timeout">超时（秒）</label>
-              <input id="def-timeout" type="number" min="1" bind:value={form.defaultTimeoutSec} />
+              <label for="def-timeout">超时</label>
+              <NumberStepper id="def-timeout" bind:value={form.defaultTimeoutSec} min={1} step={10} unit="秒" />
             </div>
             <div class="field">
               <label for="def-retries">失败重试</label>
-              <input id="def-retries" type="number" min="1" max="10" bind:value={form.defaultMaxRetries} />
+              <NumberStepper id="def-retries" bind:value={form.defaultMaxRetries} min={1} max={10} unit="次" />
             </div>
             <div class="field">
               <label for="def-conc">最大并发</label>
-              <input id="def-conc" type="number" min="1" max="16" bind:value={form.maxConcurrency} />
+              <NumberStepper id="def-conc" bind:value={form.maxConcurrency} min={1} max={16} />
             </div>
           </div>
         </div>
@@ -458,7 +482,7 @@
                   <button
                     type="button"
                     class="preset-chip"
-                    title={v.token}
+                    use:tooltip={v.token}
                     on:click={() => insertTemplateVar(v.token)}
                   >
                     + {v.label}
@@ -506,11 +530,7 @@
             <div class="field-row">
               <div class="field">
                 <label for="bark-level">通知级别</label>
-                <select id="bark-level" bind:value={form.barkLevel}>
-                  <option value="active">默认</option>
-                  <option value="timeSensitive">时效性</option>
-                  <option value="passive">静默</option>
-                </select>
+                <SelectMenu id="bark-level" bind:value={form.barkLevel} options={barkLevelOptions} />
               </div>
               <div class="field">
                 <label for="bark-group">分组</label>
@@ -576,27 +596,16 @@
               </div>
               <div class="field">
                 <label for="smtp-port">端口</label>
-                <input id="smtp-port" type="number" min="1" max="65535" bind:value={form.emailSmtpPort} />
+                <NumberStepper id="smtp-port" bind:value={form.emailSmtpPort} min={1} max={65535} />
               </div>
               <div class="field">
                 <label for="smtp-tls">加密</label>
-                <select
+                <SelectMenu
                   id="smtp-tls"
                   bind:value={form.emailTlsMode}
-                  on:change={() => {
-                    if (form.emailTlsMode === "tls" && (form.emailSmtpPort === 587 || form.emailSmtpPort === 25)) {
-                      form.emailSmtpPort = 465;
-                    } else if (form.emailTlsMode === "starttls" && (form.emailSmtpPort === 465 || form.emailSmtpPort === 25)) {
-                      form.emailSmtpPort = 587;
-                    } else if (form.emailTlsMode === "none" && (form.emailSmtpPort === 465 || form.emailSmtpPort === 587)) {
-                      form.emailSmtpPort = 25;
-                    }
-                  }}
-                >
-                  <option value="tls">SSL / TLS</option>
-                  <option value="starttls">STARTTLS</option>
-                  <option value="none">无加密</option>
-                </select>
+                  options={tlsModeOptions}
+                  on:change={(e) => onTlsModeChange(e.detail)}
+                />
               </div>
             </div>
             <div class="field-row">
@@ -688,7 +697,7 @@
                 <button
                   type="button"
                   class="icon-button"
-                  title="重新检测"
+                  use:tooltip={"重新检测"}
                   aria-label="重新检测系统代理"
                   disabled={loadingProxy}
                   on:click={refreshSystemProxy}

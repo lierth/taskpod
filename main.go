@@ -299,16 +299,17 @@ func main() {
 		startHidden := mygo.App.WasOpenedAtLogin()
 		shell.startHidden = startHidden
 		shell.window = mygo.NewWindow(mygo.WindowOptions{
-			Title:           "TaskPod",
-			Width:           1060,
-			Height:          750,
-			MinWidth:        780,
-			MinHeight:       540,
-			BackgroundColor: "light-dark(#f4f4f6, #1a1a1e)",
-			TitleBarStyle:   mygo.TitleBarHiddenInset,
-			StateKey:        "main",
-			URL:             "/",
-			Hidden:          startHidden,
+			Title:                "TaskPod",
+			Width:                1060,
+			Height:               750,
+			MinWidth:             780,
+			MinHeight:            540,
+			BackgroundColor:      "light-dark(#f4f4f6, #1a1a1e)",
+			TitleBarStyle:        mygo.TitleBarHidden,
+			TrafficLightPosition: &mygo.Point{X: 18, Y: 20},
+			StateKey:             "main",
+			URL:                  "/",
+			Hidden:               startHidden,
 		})
 		shell.window.OnClose(func(event *mygo.CloseEvent) {
 			if !shell.quitting {

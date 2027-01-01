@@ -4,6 +4,11 @@ export default defineConfig({
   name: "TaskPod",
   identifier: "com.lierth.taskpod",
   version: "1.2.0",
+  macos: {
+    infoPlist: {
+      LSUIElement: true,
+    },
+  },
   // `mygo dev` runs devCommand and loads devUrl; `mygo build` runs
   // buildCommand and embeds frontendDist into the app.
   devUrl: "http://localhost:5173",
