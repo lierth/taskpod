@@ -15,28 +15,42 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
-const misfireGraceWindow = time.Minute
+const (
+	misfireGraceWindow    = time.Minute
+	maxSchedulerSleep     = 5 * time.Second
+	minSchedulerTickDelay = 50 * time.Millisecond
+)
 
 // TaskService is the core backend service bound to the Svelte UI via MyGo.
 type TaskService struct {
-	mu              sync.Mutex
-	dataDir         string
-	logsDir         string
-	store           *Store
-	settings        AppSettings
-	tasks           map[string]Task
-	running         map[string]bool
-	deliveryActive  map[string]bool
-	sem             chan struct{}
-	stopCh          chan struct{}
-	stopOnce        sync.Once
-	telegramAPIBase string
-	githubAPIBase   string
-	appVersion      string
-	bundlePath      string
+	mu                sync.Mutex
+	dataDir           string
+	logsDir           string
+	store             *Store
+	settings          AppSettings
+	tasks             map[string]Task
+	running           map[string]bool
+	deliveryActive    map[string]bool
+	pendingDeliveries bool
+	nextDeliveryAt    time.Time
+	deliveryEpoch     uint64
+	sem               chan struct{}
+	wakeCh            chan struct{}
+	stopCh            chan struct{}
+	stopOnce          sync.Once
+	revision          atomic.Uint64
+	telegramAPIBase   string
+	githubAPIBase     string
+	appVersion        string
+	bundlePath        string
+
+	subMu       sync.Mutex
+	nextSubID   uint64
+	subscribers map[uint64]chan uint64
 
 	updateMu       sync.Mutex
 	latestUpdate   *UpdateInfo
@@ -86,53 +100,122 @@ func newTaskServiceWithDir(dataDir string) (*TaskService, error) {
 		return nil, err
 	}
 	tasks := make(map[string]Task, len(storedTasks))
+	var (
+		startupUpdated       []Task
+		startupStatusChanged []bool
+	)
 	now := time.Now()
 	for _, t := range storedTasks {
 		if t.Status == StatusActive && t.Schedule.Kind != "manual" {
 			if t.NextRunAt.IsZero() {
 				t.NextRunAt = nextRun(t, now)
-				_ = store.SaveTaskState(ctx, t)
+				startupUpdated = append(startupUpdated, t)
+				startupStatusChanged = append(startupStatusChanged, false)
 			} else if !t.NextRunAt.After(now) {
-				if skipMissedRun(&t, now) {
-					_ = store.SaveTask(ctx, t)
-				} else {
-					_ = store.SaveTaskState(ctx, t)
-				}
+				statusChanged := skipMissedRun(&t, now)
+				startupUpdated = append(startupUpdated, t)
+				startupStatusChanged = append(startupStatusChanged, statusChanged)
 			}
 		}
 		tasks[t.ID] = t
 	}
+	if len(startupUpdated) > 0 {
+		_ = store.SaveTaskStateBatch(ctx, startupUpdated, startupStatusChanged)
+	}
+	hasPending, nextDeliveryAt, _ := store.NextPendingDelivery(ctx)
 	maxConc := settings.MaxConcurrency
 	if maxConc <= 0 {
 		maxConc = 4
 	}
-	return &TaskService{
-		dataDir:        dataDir,
-		logsDir:        logsDir,
-		store:          store,
-		settings:       settings,
-		tasks:          tasks,
-		running:        make(map[string]bool),
-		deliveryActive: make(map[string]bool),
-		sem:            make(chan struct{}, maxConc),
-		stopCh:         make(chan struct{}),
-		appVersion:     fallbackAppVer,
-		updateProgress: UpdateProgress{Stage: "idle"},
-	}, nil
+	svc := &TaskService{
+		dataDir:           dataDir,
+		logsDir:           logsDir,
+		store:             store,
+		settings:          settings,
+		tasks:             tasks,
+		running:           make(map[string]bool),
+		deliveryActive:    make(map[string]bool),
+		pendingDeliveries: hasPending,
+		nextDeliveryAt:    nextDeliveryAt,
+		sem:               make(chan struct{}, maxConc),
+		wakeCh:            make(chan struct{}, 1),
+		stopCh:            make(chan struct{}),
+		subscribers:       make(map[uint64]chan uint64),
+		appVersion:        fallbackAppVer,
+		updateProgress:    UpdateProgress{Stage: "idle"},
+	}
+	svc.revision.Store(1)
+	return svc, nil
+}
+
+func (s *TaskService) wakeScheduler() {
+	select {
+	case s.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (s *TaskService) nextSchedulerWait(now time.Time) time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	wait := maxSchedulerSleep
+	for id, t := range s.tasks {
+		if t.Status != StatusActive || t.Schedule.Kind == "manual" || s.running[id] {
+			continue
+		}
+		if t.NextRunAt.IsZero() {
+			return minSchedulerTickDelay
+		}
+		d := t.NextRunAt.Sub(now)
+		if d <= 0 {
+			return minSchedulerTickDelay
+		}
+		if d < wait {
+			wait = d
+		}
+	}
+	if s.pendingDeliveries {
+		if s.nextDeliveryAt.IsZero() {
+			return minSchedulerTickDelay
+		}
+		d := s.nextDeliveryAt.Sub(now)
+		if d <= 0 {
+			return minSchedulerTickDelay
+		}
+		if d < wait {
+			wait = d
+		}
+	}
+	if wait < minSchedulerTickDelay {
+		return minSchedulerTickDelay
+	}
+	return wait
 }
 
 func (s *TaskService) startScheduler() {
 	go func() {
-		ticker := time.NewTicker(time.Second)
-		defer ticker.Stop()
+		timer := time.NewTimer(s.nextSchedulerWait(time.Now()))
+		defer timer.Stop()
 		for {
 			select {
-			case now := <-ticker.C:
+			case now := <-timer.C:
 				s.tickTasks(now)
 				s.tickDeliveries(now)
+			case <-s.wakeCh:
+				now := time.Now()
+				s.tickTasks(now)
+				s.tickDeliveries(now)
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
 			case <-s.stopCh:
 				return
 			}
+			timer.Reset(s.nextSchedulerWait(time.Now()))
 		}
 	}()
 }
@@ -146,7 +229,44 @@ func (s *TaskService) Shutdown() {
 	})
 }
 
+func (s *TaskService) GetRevision() uint64 {
+	return s.revision.Load()
+}
+
+func (s *TaskService) subscribeStateChanges() (<-chan uint64, func()) {
+	ch := make(chan uint64, 1)
+	s.subMu.Lock()
+	s.nextSubID++
+	id := s.nextSubID
+	s.subscribers[id] = ch
+	s.subMu.Unlock()
+	return ch, func() {
+		s.subMu.Lock()
+		delete(s.subscribers, id)
+		s.subMu.Unlock()
+	}
+}
+
 func (s *TaskService) emitStateChange() {
+	rev := s.revision.Add(1)
+
+	s.subMu.Lock()
+	for _, ch := range s.subscribers {
+		select {
+		case ch <- rev:
+		default:
+			select {
+			case <-ch:
+			default:
+			}
+			select {
+			case ch <- rev:
+			default:
+			}
+		}
+	}
+	s.subMu.Unlock()
+
 	s.mu.Lock()
 	cb := s.onStateChange
 	s.mu.Unlock()
@@ -155,29 +275,7 @@ func (s *TaskService) emitStateChange() {
 	}
 }
 
-func (s *TaskService) ListTasks() []Task {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := make([]Task, 0, len(s.tasks))
-	for _, t := range s.tasks {
-		t.IsRunning = s.running[t.ID]
-		out = append(out, t)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
-			return out[i].CreatedAt.After(out[j].CreatedAt)
-		}
-		if out[i].Name != out[j].Name {
-			return out[i].Name < out[j].Name
-		}
-		return out[i].ID < out[j].ID
-	})
-	return out
-}
-
-func (s *TaskService) GetSummary() TraySummary {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *TaskService) computeSummaryLocked() TraySummary {
 	var sum TraySummary
 	for _, t := range s.tasks {
 		if t.Status == StatusArchived {
@@ -210,6 +308,49 @@ func (s *TaskService) GetSummary() TraySummary {
 		}
 	}
 	return sum
+}
+
+func (s *TaskService) sortedTasksLocked() []Task {
+	out := make([]Task, 0, len(s.tasks))
+	for _, t := range s.tasks {
+		t.IsRunning = s.running[t.ID]
+		out = append(out, t)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.After(out[j].CreatedAt)
+		}
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
+// GetDashboard returns tasks, tray summary, and state revision in a single lock & roundtrip.
+func (s *TaskService) GetDashboard() DashboardSnapshot {
+	s.mu.Lock()
+	tasks := s.sortedTasksLocked()
+	sum := s.computeSummaryLocked()
+	s.mu.Unlock()
+	return DashboardSnapshot{
+		Tasks:    tasks,
+		Summary:  sum,
+		Revision: s.revision.Load(),
+	}
+}
+
+func (s *TaskService) ListTasks() []Task {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sortedTasksLocked()
+}
+
+func (s *TaskService) GetSummary() TraySummary {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.computeSummaryLocked()
 }
 
 func (s *TaskService) GetTask(id string) (Task, error) {
@@ -456,6 +597,7 @@ func (s *TaskService) UpdateTaskSettings(id string, settings TaskSettings) (Task
 	if err := s.store.SaveTask(context.Background(), task); err != nil {
 		return Task{}, err
 	}
+	s.wakeScheduler()
 	s.emitStateChange()
 	return task, nil
 }
@@ -495,30 +637,34 @@ func (s *TaskService) SetTaskActive(id string, active bool) (Task, error) {
 	s.tasks[id] = task
 	s.mu.Unlock()
 
-	if err := s.store.SaveTask(context.Background(), task); err != nil {
+	if err := s.store.SaveTaskStatusAndState(context.Background(), task); err != nil {
 		return Task{}, err
 	}
+	s.wakeScheduler()
 	s.emitStateChange()
 	return task, nil
 }
 
 func (s *TaskService) PauseAllTasks() error {
 	s.mu.Lock()
-	var changed []Task
+	var (
+		changed []Task
+		flags   []bool
+	)
 	for id, t := range s.tasks {
 		if t.Status == StatusActive {
 			t.Status = StatusPaused
 			t.NextRunAt = time.Time{}
 			s.tasks[id] = t
 			changed = append(changed, t)
+			flags = append(flags, true)
 		}
 	}
 	s.mu.Unlock()
-	for _, t := range changed {
-		if err := s.store.SaveTask(context.Background(), t); err != nil {
-			return err
-		}
+	if err := s.store.SaveTaskStateBatch(context.Background(), changed, flags); err != nil {
+		return err
 	}
+	s.wakeScheduler()
 	s.emitStateChange()
 	return nil
 }
@@ -526,7 +672,10 @@ func (s *TaskService) PauseAllTasks() error {
 func (s *TaskService) ResumeAllTasks() error {
 	now := time.Now()
 	s.mu.Lock()
-	var changed []Task
+	var (
+		changed []Task
+		flags   []bool
+	)
 	for id, t := range s.tasks {
 		if t.Schedule.Kind == "manual" {
 			continue
@@ -537,14 +686,14 @@ func (s *TaskService) ResumeAllTasks() error {
 			t.NextRunAt = nextRun(t, now)
 			s.tasks[id] = t
 			changed = append(changed, t)
+			flags = append(flags, true)
 		}
 	}
 	s.mu.Unlock()
-	for _, t := range changed {
-		if err := s.store.SaveTask(context.Background(), t); err != nil {
-			return err
-		}
+	if err := s.store.SaveTaskStateBatch(context.Background(), changed, flags); err != nil {
+		return err
 	}
+	s.wakeScheduler()
 	s.emitStateChange()
 	return nil
 }
@@ -562,7 +711,7 @@ func (s *TaskService) ArchiveTask(id string) (Task, error) {
 	s.tasks[id] = task
 	s.mu.Unlock()
 
-	if err := s.store.SaveTask(context.Background(), task); err != nil {
+	if err := s.store.SaveTaskStatusAndState(context.Background(), task); err != nil {
 		return Task{}, err
 	}
 	s.emitStateChange()
@@ -582,7 +731,7 @@ func (s *TaskService) RestoreTask(id string) (Task, error) {
 	s.tasks[id] = task
 	s.mu.Unlock()
 
-	if err := s.store.SaveTask(context.Background(), task); err != nil {
+	if err := s.store.SaveTaskStatusAndState(context.Background(), task); err != nil {
 		return Task{}, err
 	}
 	s.emitStateChange()
@@ -763,6 +912,7 @@ func (s *TaskService) RetryDelivery(id string) error {
 	if err := s.store.SaveDelivery(context.Background(), d); err != nil {
 		return err
 	}
+	s.notePendingDelivery(d.NextAttemptAt)
 	go s.deliverRecord(d)
 	return nil
 }
@@ -1122,14 +1272,12 @@ func (s *TaskService) DownloadAndInstallUpdate() error {
 }
 
 func (s *TaskService) tickTasks(now time.Time) {
-	type persistedSkip struct {
-		task          Task
-		statusChanged bool
-	}
-
 	s.mu.Lock()
-	var due []Task
-	var skipped []persistedSkip
+	var (
+		due           []Task
+		skippedTasks  []Task
+		skippedStatus []bool
+	)
 	for id, t := range s.tasks {
 		if t.Status != StatusActive || t.Schedule.Kind == "manual" || s.running[id] {
 			continue
@@ -1137,14 +1285,16 @@ func (s *TaskService) tickTasks(now time.Time) {
 		if t.NextRunAt.IsZero() {
 			t.NextRunAt = nextRun(t, now)
 			s.tasks[id] = t
-			skipped = append(skipped, persistedSkip{task: t})
+			skippedTasks = append(skippedTasks, t)
+			skippedStatus = append(skippedStatus, false)
 			continue
 		}
 		if !t.NextRunAt.After(now) {
 			if now.Sub(t.NextRunAt) > misfireGraceWindow {
 				statusChanged := skipMissedRun(&t, now)
 				s.tasks[id] = t
-				skipped = append(skipped, persistedSkip{task: t, statusChanged: statusChanged})
+				skippedTasks = append(skippedTasks, t)
+				skippedStatus = append(skippedStatus, statusChanged)
 				continue
 			}
 			s.running[id] = true
@@ -1153,21 +1303,12 @@ func (s *TaskService) tickTasks(now time.Time) {
 	}
 	s.mu.Unlock()
 
-	if len(skipped) > 0 {
-		ctx := context.Background()
-		for _, item := range skipped {
-			var err error
-			if item.statusChanged {
-				err = s.store.SaveTask(ctx, item.task)
-			} else {
-				err = s.store.SaveTaskState(ctx, item.task)
-			}
-			if err != nil {
-				log.Printf("save skipped task %s: %v", item.task.ID, err)
-			}
+	if len(skippedTasks) > 0 {
+		if err := s.store.SaveTaskStateBatch(context.Background(), skippedTasks, skippedStatus); err != nil {
+			log.Printf("save skipped tasks: %v", err)
 		}
 	}
-	if len(due) > 0 || len(skipped) > 0 {
+	if len(due) > 0 || len(skippedTasks) > 0 {
 		s.emitStateChange()
 	}
 	for _, t := range due {
@@ -1247,6 +1388,7 @@ retryLoop:
 		s.mu.Unlock()
 		return
 	}
+	prevStatus := current.Status
 	current.RunCount++
 	current.LastRunAt = finished
 
@@ -1356,28 +1498,32 @@ retryLoop:
 		}
 	}
 
+	statusChanged := current.Status != prevStatus
+	pruneRuns := current.RunCount > 200 && current.RunCount%20 == 0
 	s.tasks[task.ID] = current
+	if len(deliveriesToSend) > 0 {
+		s.deliveryEpoch++
+		s.pendingDeliveries = true
+		if s.nextDeliveryAt.IsZero() || finished.Before(s.nextDeliveryAt) {
+			s.nextDeliveryAt = finished
+		}
+	}
 	sysNotify := s.settings.SystemNotify
 	notifyDesktop := s.notifyDesktop
 	s.mu.Unlock()
 
 	ctx := context.Background()
-	if err := s.store.InsertRun(ctx, run); err != nil {
-		log.Printf("insert run: %v", err)
-	}
-	if err := s.store.SaveTask(ctx, current); err != nil {
-		log.Printf("save task: %v", err)
-	}
-	for _, d := range deliveriesToSend {
-		if err := s.store.SaveDelivery(ctx, d); err != nil {
-			log.Printf("save delivery: %v", err)
-			continue
+	if err := s.store.RecordRunOutcome(ctx, run, current, statusChanged, deliveriesToSend, pruneRuns); err != nil {
+		log.Printf("record run outcome: %v", err)
+	} else {
+		for _, d := range deliveriesToSend {
+			go s.deliverRecord(d)
 		}
-		go s.deliverRecord(d)
 	}
 	if sysNotify && notifyDesktop != nil && desktopTitle != "" {
 		notifyDesktop(desktopTitle, desktopBody)
 	}
+	s.wakeScheduler()
 	s.emitStateChange()
 }
 
@@ -1406,9 +1552,49 @@ func buildDeliveries(task Task, runID string, maxRetries int, now time.Time, pay
 	return out
 }
 
-func (s *TaskService) tickDeliveries(now time.Time) {
-	due, err := s.store.ListDueDeliveries(context.Background(), now)
+func (s *TaskService) notePendingDelivery(at time.Time) {
+	s.mu.Lock()
+	s.deliveryEpoch++
+	s.pendingDeliveries = true
+	if at.IsZero() || s.nextDeliveryAt.IsZero() || at.Before(s.nextDeliveryAt) {
+		s.nextDeliveryAt = at
+	}
+	s.mu.Unlock()
+	s.wakeScheduler()
+}
+
+func (s *TaskService) refreshPendingDeliveries(ctx context.Context) {
+	s.mu.Lock()
+	epoch := s.deliveryEpoch
+	s.mu.Unlock()
+
+	hasPending, nextAt, err := s.store.NextPendingDelivery(ctx)
 	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	if s.deliveryEpoch == epoch {
+		s.pendingDeliveries = hasPending
+		s.nextDeliveryAt = nextAt
+	}
+	s.mu.Unlock()
+}
+
+func (s *TaskService) tickDeliveries(now time.Time) {
+	s.mu.Lock()
+	if !s.pendingDeliveries || (!s.nextDeliveryAt.IsZero() && s.nextDeliveryAt.After(now)) {
+		s.mu.Unlock()
+		return
+	}
+	s.mu.Unlock()
+
+	ctx := context.Background()
+	due, err := s.store.ListDueDeliveries(ctx, now)
+	if err != nil {
+		return
+	}
+	if len(due) == 0 {
+		s.refreshPendingDeliveries(ctx)
 		return
 	}
 	for _, d := range due {
@@ -1459,6 +1645,11 @@ func (s *TaskService) deliverRecord(d DeliveryRecord) {
 		}
 	}
 	_ = s.store.SaveDelivery(context.Background(), d)
+	if d.Status == "pending" {
+		s.notePendingDelivery(d.NextAttemptAt)
+	} else {
+		s.refreshPendingDeliveries(context.Background())
+	}
 	s.emitStateChange()
 }
 

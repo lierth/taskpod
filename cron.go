@@ -3,9 +3,16 @@ package main
 import (
 	"errors"
 	"fmt"
+	"math/bits"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+)
+
+var (
+	cronCacheMu sync.RWMutex
+	cronCache   = make(map[string]*cronSpec)
 )
 
 type cronSpec struct {
@@ -33,20 +40,29 @@ func parseCron(expr string) (*cronSpec, error) {
 	if raw == "" {
 		return nil, errors.New("Cron 表达式不能为空")
 	}
+
+	cronCacheMu.RLock()
+	if cached, ok := cronCache[raw]; ok {
+		cronCacheMu.RUnlock()
+		return cached, nil
+	}
+	cronCacheMu.RUnlock()
+
+	normalized := raw
 	switch strings.ToLower(raw) {
 	case "@yearly", "@annually":
-		raw = "0 0 1 1 *"
+		normalized = "0 0 1 1 *"
 	case "@monthly":
-		raw = "0 0 1 * *"
+		normalized = "0 0 1 * *"
 	case "@weekly":
-		raw = "0 0 * * 0"
+		normalized = "0 0 * * 0"
 	case "@daily", "@midnight":
-		raw = "0 0 * * *"
+		normalized = "0 0 * * *"
 	case "@hourly":
-		raw = "0 * * * *"
+		normalized = "0 * * * *"
 	}
 
-	fields := strings.Fields(raw)
+	fields := strings.Fields(normalized)
 	if len(fields) != 5 {
 		return nil, errors.New("Cron 表达式需要 5 段（分 时 日 月 周），例如 0 9 * * *")
 	}
@@ -72,7 +88,7 @@ func parseCron(expr string) (*cronSpec, error) {
 		return nil, fmt.Errorf("星期字段无效: %w", err)
 	}
 
-	return &cronSpec{
+	spec := &cronSpec{
 		minute:        minMask,
 		hour:          uint32(hourMask),
 		dom:           uint32(domMask),
@@ -80,7 +96,14 @@ func parseCron(expr string) (*cronSpec, error) {
 		dow:           uint8(dowMask),
 		domRestricted: fields[2] != "*",
 		dowRestricted: fields[4] != "*",
-	}, nil
+	}
+	cronCacheMu.Lock()
+	if len(cronCache) >= 256 {
+		cronCache = make(map[string]*cronSpec)
+	}
+	cronCache[raw] = spec
+	cronCacheMu.Unlock()
+	return spec, nil
 }
 
 func parseCronField(field string, minVal, maxVal int, names map[string]int, mapSevenToZero bool) (uint64, error) {
@@ -193,31 +216,104 @@ func (c *cronSpec) matchesDay(t time.Time) bool {
 	return true
 }
 
-// next returns the earliest fire time strictly after after.
+var monthLengths = [13]int{0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}
+
+func daysInMonth(year int, month time.Month) int {
+	if month == time.February && (year%4 == 0 && (year%100 != 0 || year%400 == 0)) {
+		return 29
+	}
+	return monthLengths[month]
+}
+
+// next returns the earliest fire time strictly after after using bitmask jumps.
 func (c *cronSpec) next(after time.Time) (time.Time, bool) {
 	t := after.Truncate(time.Minute).Add(time.Minute)
 	limitYear := t.Year() + 5
+	loc := t.Location()
 
-	for t.Year() <= limitYear {
-		if (c.month & (1 << uint(t.Month()))) == 0 {
-			t = time.Date(t.Year(), t.Month()+1, 1, 0, 0, 0, 0, t.Location())
+	for {
+		year, month, day := t.Date()
+		if year > limitYear {
+			return time.Time{}, false
+		}
+
+		curMonth := uint(month)
+		if (c.month & (1 << curMonth)) == 0 {
+			rem := c.month &^ ((1 << curMonth) - 1)
+			if rem == 0 {
+				t = time.Date(year+1, time.January, 1, 0, 0, 0, 0, loc)
+			} else {
+				t = time.Date(year, time.Month(bits.TrailingZeros16(rem)), 1, 0, 0, 0, 0, loc)
+			}
 			continue
 		}
+
 		if !c.matchesDay(t) {
-			t = time.Date(t.Year(), t.Month(), t.Day()+1, 0, 0, 0, 0, t.Location())
+			dim := daysInMonth(year, month)
+			nextDay := 0
+			if !c.dowRestricted {
+				if day < dim {
+					rem := c.dom &^ ((1 << uint(day+1)) - 1)
+					if rem != 0 {
+						if cand := bits.TrailingZeros32(rem); cand <= dim {
+							nextDay = cand
+						}
+					}
+				}
+			} else {
+				wd := int(t.Weekday())
+				for d := day + 1; d <= dim; d++ {
+					wd++
+					if wd == 7 {
+						wd = 0
+					}
+					dowMatch := (c.dow & (1 << uint(wd))) != 0
+					if c.domRestricted {
+						if dowMatch || (c.dom&(1<<uint(d))) != 0 {
+							nextDay = d
+							break
+						}
+					} else if dowMatch {
+						nextDay = d
+						break
+					}
+				}
+			}
+			if nextDay > 0 {
+				t = time.Date(year, month, nextDay, 0, 0, 0, 0, loc)
+			} else {
+				t = time.Date(year, month+1, 1, 0, 0, 0, 0, loc)
+			}
 			continue
 		}
-		if (c.hour & (1 << uint(t.Hour()))) == 0 {
-			t = time.Date(t.Year(), t.Month(), t.Day(), t.Hour()+1, 0, 0, 0, t.Location())
+
+		hour := t.Hour()
+		curHour := uint(hour)
+		if (c.hour & (1 << curHour)) == 0 {
+			rem := c.hour &^ ((1 << curHour) - 1)
+			if rem == 0 {
+				t = time.Date(year, month, day+1, 0, 0, 0, 0, loc)
+			} else {
+				t = time.Date(year, month, day, bits.TrailingZeros32(rem), 0, 0, 0, loc)
+			}
 			continue
 		}
-		if (c.minute & (1 << uint(t.Minute()))) == 0 {
-			t = t.Add(time.Minute)
+
+		minute := t.Minute()
+		curMin := uint(minute)
+		if (c.minute & (1 << curMin)) == 0 {
+			rem := c.minute &^ ((1 << curMin) - 1)
+			if rem == 0 {
+				t = time.Date(year, month, day, hour+1, 0, 0, 0, loc)
+			} else {
+				nextMin := bits.TrailingZeros64(rem)
+				t = t.Add(time.Duration(nextMin-minute) * time.Minute)
+			}
 			continue
 		}
+
 		return t, true
 	}
-	return time.Time{}, false
 }
 
 func nextCronTime(expr string, after time.Time) (time.Time, error) {

@@ -10,10 +10,52 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/egoist/mygo/netproxy"
 )
+
+var (
+	directTransportOnce sync.Once
+	directTransport     *http.Transport
+
+	customTransportMu sync.Mutex
+	customTransports  = make(map[string]*http.Transport)
+
+	httpProbeURL  = &url.URL{Scheme: "http", Host: "example.com", Path: "/"}
+	httpsProbeURL = &url.URL{Scheme: "https", Host: "example.com", Path: "/"}
+)
+
+func getDirectTransport() *http.Transport {
+	directTransportOnce.Do(func() {
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.Proxy = nil
+		tr.MaxIdleConnsPerHost = 16
+		directTransport = tr
+	})
+	return directTransport
+}
+
+func getCustomTransport(proxyURL *url.URL) *http.Transport {
+	key := proxyURL.String()
+	customTransportMu.Lock()
+	defer customTransportMu.Unlock()
+	if tr, ok := customTransports[key]; ok {
+		return tr
+	}
+	if len(customTransports) >= 16 {
+		for k, tr := range customTransports {
+			tr.CloseIdleConnections()
+			delete(customTransports, k)
+		}
+	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = http.ProxyURL(proxyURL)
+	tr.MaxIdleConnsPerHost = 16
+	customTransports[key] = tr
+	return tr
+}
 
 // resolveCustomProxyURL validates and optionally attaches proxy credentials from settings.
 func resolveCustomProxyURL(settings AppSettings) (*url.URL, error) {
@@ -37,27 +79,23 @@ func resolveCustomProxyURL(settings AppSettings) (*url.URL, error) {
 	return u, nil
 }
 
-// buildHTTPClient returns an http.Client honoring the configured proxy mode.
+// buildHTTPClient returns an http.Client honoring the configured proxy mode
+// while reusing pooled keep-alive transports across calls.
 func buildHTTPClient(settings AppSettings, timeout time.Duration) (*http.Client, error) {
 	if timeout <= 0 {
 		timeout = 15 * time.Second
 	}
 	switch settings.ProxyMode {
 	case "off":
-		tr := http.DefaultTransport.(*http.Transport).Clone()
-		tr.Proxy = nil
-		return &http.Client{Transport: tr, Timeout: timeout}, nil
+		return &http.Client{Transport: getDirectTransport(), Timeout: timeout}, nil
 	case "custom":
 		proxyURL, err := resolveCustomProxyURL(settings)
 		if err != nil {
 			return nil, err
 		}
-		tr := http.DefaultTransport.(*http.Transport).Clone()
-		tr.Proxy = http.ProxyURL(proxyURL)
-		return &http.Client{Transport: tr, Timeout: timeout}, nil
+		return &http.Client{Transport: getCustomTransport(proxyURL), Timeout: timeout}, nil
 	default: // "system"
-		tr := netproxy.Transport().Clone()
-		return &http.Client{Transport: tr, Timeout: timeout}, nil
+		return &http.Client{Transport: netproxy.Transport(), Timeout: timeout}, nil
 	}
 }
 
@@ -67,12 +105,9 @@ func isProxyEnv(entry string) bool {
 	if !ok {
 		return false
 	}
-	switch strings.ToUpper(k) {
-	case "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY":
-		return true
-	default:
-		return false
-	}
+	return strings.EqualFold(k, "HTTP_PROXY") ||
+		strings.EqualFold(k, "HTTPS_PROXY") ||
+		strings.EqualFold(k, "ALL_PROXY")
 }
 
 // appendProxyEnv appends proxy environment variables matching settings.ProxyMode.
@@ -94,8 +129,8 @@ func appendProxyEnv(env []string, settings AppSettings) []string {
 		}
 		return env
 	default: // "system"
-		httpProxy := resolveSystemProxyString("http://example.com/")
-		httpsProxy := resolveSystemProxyString("https://example.com/")
+		httpProxy := resolveSystemProxyForURL(httpProbeURL)
+		httpsProxy := resolveSystemProxyForURL(httpsProbeURL)
 		if httpProxy != "" {
 			env = append(env, "HTTP_PROXY="+httpProxy, "http_proxy="+httpProxy)
 		}
@@ -113,16 +148,20 @@ func appendProxyEnv(env []string, settings AppSettings) []string {
 	}
 }
 
-func resolveSystemProxyString(target string) string {
-	u, err := url.Parse(target)
-	if err != nil {
-		return ""
-	}
+func resolveSystemProxyForURL(u *url.URL) string {
 	proxyURL, err := netproxy.Proxy(&http.Request{URL: u})
 	if err != nil || proxyURL == nil {
 		return ""
 	}
 	return proxyURL.String()
+}
+
+func resolveSystemProxyString(target string) string {
+	u, err := url.Parse(target)
+	if err != nil {
+		return ""
+	}
+	return resolveSystemProxyForURL(u)
 }
 
 func redactProxyURLString(raw string) string {

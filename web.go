@@ -3,6 +3,7 @@
 package main
 
 import (
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -11,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"net/http"
@@ -199,25 +201,60 @@ func (a *webAuth) handleLogout(w http.ResponseWriter, r *http.Request) {
 
 var serviceErrorType = reflect.TypeOf((*error)(nil)).Elem()
 
-func callServiceMethod(service *TaskService, method string, rawArgs []json.RawMessage) (any, error) {
-	parts := strings.SplitN(method, ".", 2)
-	if len(parts) != 2 || parts[0] != "TaskService" {
-		return nil, errors.New("未知的接口方法")
+type serviceMethod struct {
+	fn       reflect.Value
+	argTypes []reflect.Type
+	hasError bool
+	hasRet   bool
+}
+
+type methodTable map[string]serviceMethod
+
+func buildMethodTable(service *TaskService) methodTable {
+	sv := reflect.ValueOf(service)
+	st := sv.Type()
+	tbl := make(methodTable, st.NumMethod())
+	for i := range st.NumMethod() {
+		mt := st.Method(i)
+		ft := mt.Type
+		if ft.IsVariadic() {
+			continue
+		}
+		numIn := ft.NumIn() - 1 // exclude receiver
+		argTypes := make([]reflect.Type, numIn)
+		for j := range numIn {
+			argTypes[j] = ft.In(j + 1)
+		}
+		numOut := ft.NumOut()
+		hasErr := numOut > 0 && ft.Out(numOut-1).Implements(serviceErrorType)
+		retCount := numOut
+		if hasErr {
+			retCount--
+		}
+		tbl["TaskService."+mt.Name] = serviceMethod{
+			fn:       sv.Method(i),
+			argTypes: argTypes,
+			hasError: hasErr,
+			hasRet:   retCount > 0,
+		}
 	}
-	m := reflect.ValueOf(service).MethodByName(parts[1])
-	if !m.IsValid() {
+	return tbl
+}
+
+func (tbl methodTable) call(method string, rawArgs []json.RawMessage) (any, error) {
+	sm, ok := tbl[method]
+	if !ok {
+		if !strings.HasPrefix(method, "TaskService.") {
+			return nil, errors.New("未知的接口方法")
+		}
 		return nil, fmt.Errorf("未知的接口方法: %s", method)
 	}
-	mt := m.Type()
-	if mt.IsVariadic() {
-		return nil, errors.New("不支持可变参数接口")
+	if len(rawArgs) != len(sm.argTypes) {
+		return nil, fmt.Errorf("参数数量不匹配: %s 需要 %d 个参数", method, len(sm.argTypes))
 	}
-	if len(rawArgs) != mt.NumIn() {
-		return nil, fmt.Errorf("参数数量不匹配: %s 需要 %d 个参数", method, mt.NumIn())
-	}
-	args := make([]reflect.Value, mt.NumIn())
-	for i := range mt.NumIn() {
-		argPtr := reflect.New(mt.In(i))
+	args := make([]reflect.Value, len(sm.argTypes))
+	for i, typ := range sm.argTypes {
+		argPtr := reflect.New(typ)
 		if len(rawArgs[i]) > 0 {
 			if err := json.Unmarshal(rawArgs[i], argPtr.Interface()); err != nil {
 				return nil, fmt.Errorf("参数 %d 解析失败: %w", i+1, err)
@@ -225,21 +262,25 @@ func callServiceMethod(service *TaskService, method string, rawArgs []json.RawMe
 		}
 		args[i] = argPtr.Elem()
 	}
-	out := m.Call(args)
-	if len(out) > 0 && out[len(out)-1].Type().Implements(serviceErrorType) {
+	out := sm.fn.Call(args)
+	if sm.hasError {
 		last := out[len(out)-1]
-		out = out[:len(out)-1]
 		if !last.IsNil() {
 			return nil, last.Interface().(error)
 		}
 	}
-	if len(out) == 0 {
+	if !sm.hasRet {
 		return nil, nil
 	}
 	return out[0].Interface(), nil
 }
 
+func callServiceMethod(service *TaskService, method string, rawArgs []json.RawMessage) (any, error) {
+	return buildMethodTable(service).call(method, rawArgs)
+}
+
 func handleAPICall(service *TaskService) http.HandlerFunc {
+	tbl := buildMethodTable(service)
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -254,7 +295,7 @@ func handleAPICall(service *TaskService) http.HandlerFunc {
 			writeJSONError(w, http.StatusBadRequest, "请求格式错误")
 			return
 		}
-		result, err := callServiceMethod(service, req.Method, req.Args)
+		result, err := tbl.call(req.Method, req.Args)
 		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
@@ -263,28 +304,159 @@ func handleAPICall(service *TaskService) http.HandlerFunc {
 	}
 }
 
-func serveWebApp(w http.ResponseWriter, r *http.Request) {
-	if strings.HasPrefix(r.URL.Path, "/api/") {
-		writeJSONError(w, http.StatusNotFound, "not found")
+func handleEvents(service *TaskService) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			writeJSONError(w, http.StatusInternalServerError, "streaming unsupported")
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache, no-store")
+		w.Header().Set("Connection", "keep-alive")
+		w.Header().Set("X-Accel-Buffering", "no")
+
+		ch, unsub := service.subscribeStateChanges()
+		defer unsub()
+
+		_, _ = fmt.Fprintf(w, "data: %d\n\n", service.GetRevision())
+		flusher.Flush()
+
+		keepAlive := time.NewTicker(25 * time.Second)
+		defer keepAlive.Stop()
+
+		for {
+			select {
+			case rev := <-ch:
+				if _, err := fmt.Fprintf(w, "data: %d\n\n", rev); err != nil {
+					return
+				}
+				flusher.Flush()
+			case <-keepAlive.C:
+				if _, err := io.WriteString(w, ": ping\n\n"); err != nil {
+					return
+				}
+				flusher.Flush()
+			case <-r.Context().Done():
+				return
+			case <-service.stopCh:
+				return
+			}
+		}
+	}
+}
+
+func newWebAppHandler() http.HandlerFunc {
+	sub, subErr := fs.Sub(webDist, "dist")
+	var fileServer http.Handler
+	if subErr == nil {
+		fileServer = http.FileServerFS(sub)
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			writeJSONError(w, http.StatusNotFound, "not found")
+			return
+		}
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		if subErr != nil {
+			http.Error(w, "frontend not embedded", http.StatusInternalServerError)
+			return
+		}
+		clean := path.Clean("/" + r.URL.Path)
+		if clean == "/" {
+			clean = "/index.html"
+		}
+		if strings.HasPrefix(clean, "/assets/") {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		} else {
+			w.Header().Set("Cache-Control", "no-cache")
+		}
+		if _, err := fs.Stat(sub, strings.TrimPrefix(clean, "/")); err != nil {
+			w.Header().Set("Cache-Control", "no-cache")
+			http.ServeFileFS(w, r, webDist, "dist/index.html")
+			return
+		}
+		fileServer.ServeHTTP(w, r)
+	}
+}
+
+var gzipWriterPool = sync.Pool{
+	New: func() any {
+		zw, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+		return zw
+	},
+}
+
+type gzipResponseWriter struct {
+	http.ResponseWriter
+	zw          *gzip.Writer
+	wroteHeader bool
+	gzipped     bool
+}
+
+func (g *gzipResponseWriter) WriteHeader(code int) {
+	if g.wroteHeader {
 		return
 	}
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("X-Frame-Options", "DENY")
-	w.Header().Set("Referrer-Policy", "no-referrer")
-	sub, err := fs.Sub(webDist, "dist")
-	if err != nil {
-		http.Error(w, "frontend not embedded", http.StatusInternalServerError)
+	g.wroteHeader = true
+	if code == http.StatusNoContent || code == http.StatusNotModified || (code >= 100 && code < 200) {
+		g.ResponseWriter.Header().Del("Content-Encoding")
+		g.ResponseWriter.WriteHeader(code)
 		return
 	}
-	clean := path.Clean("/" + r.URL.Path)
-	if clean == "/" {
-		clean = "/index.html"
+	g.gzipped = true
+	h := g.ResponseWriter.Header()
+	h.Set("Content-Encoding", "gzip")
+	h.Del("Content-Length")
+	g.ResponseWriter.WriteHeader(code)
+}
+
+func (g *gzipResponseWriter) Write(p []byte) (int, error) {
+	if !g.wroteHeader {
+		g.WriteHeader(http.StatusOK)
 	}
-	if _, err := fs.Stat(sub, strings.TrimPrefix(clean, "/")); err != nil {
-		http.ServeFileFS(w, r, webDist, "dist/index.html")
-		return
+	if !g.gzipped {
+		return g.ResponseWriter.Write(p)
 	}
-	http.FileServerFS(sub).ServeHTTP(w, r)
+	return g.zw.Write(p)
+}
+
+func (g *gzipResponseWriter) Flush() {
+	if g.gzipped {
+		_ = g.zw.Flush()
+	}
+	if f, ok := g.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func gzipMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead || r.URL.Path == "/api/events" || !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		w.Header().Add("Vary", "Accept-Encoding")
+
+		zw := gzipWriterPool.Get().(*gzip.Writer)
+		zw.Reset(w)
+		grw := &gzipResponseWriter{ResponseWriter: w, zw: zw}
+		defer func() {
+			if grw.gzipped {
+				_ = zw.Close()
+			}
+			zw.Reset(io.Discard)
+			gzipWriterPool.Put(zw)
+		}()
+
+		next.ServeHTTP(grw, r)
+	})
 }
 
 func recoverJSON(next http.Handler) http.Handler {
@@ -332,11 +504,12 @@ func main() {
 	mux.HandleFunc("/api/login", auth.handleLogin)
 	mux.HandleFunc("/api/logout", auth.handleLogout)
 	mux.HandleFunc("/api/call", auth.requireAuth(handleAPICall(service)))
-	mux.HandleFunc("/", serveWebApp)
+	mux.HandleFunc("/api/events", auth.requireAuth(handleEvents(service)))
+	mux.HandleFunc("/", newWebAppHandler())
 
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           recoverJSON(mux),
+		Handler:           recoverJSON(gzipMiddleware(mux)),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}

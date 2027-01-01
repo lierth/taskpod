@@ -3,6 +3,7 @@
   import Icons from "./Icons.svelte";
   import {
     TaskService,
+    events as appEvents,
     type AppSettings,
     type DeliveryRecord,
     type EnvVar,
@@ -64,6 +65,7 @@
   // Script editor state
   let scriptText = "";
   let scriptBaseline = "";
+  let scriptLoadedForId = "";
   let loadingScript = false;
   let savingScript = false;
   let scriptError = "";
@@ -72,6 +74,8 @@
   let runs: RunRecord[] = [];
   let deliveries: DeliveryRecord[] = [];
   let loadingHistory = false;
+  let historyInFlight = false;
+  let historyQueued = false;
   let openLogIds: Record<string, boolean> = {};
   let runLogs: Record<string, string> = {};
   let loadingLogId = "";
@@ -111,7 +115,6 @@
 
   let cronTimer: ReturnType<typeof setTimeout> | null = null;
   let cronSeq = 0;
-  let pendingTimers: ReturnType<typeof setTimeout>[] = [];
 
   $: if (task && task.id !== loadedId) {
     loadedId = task.id;
@@ -123,15 +126,16 @@
     runLogs = {};
     openPayloadIds = {};
     formattedPayloads = {};
+    scriptLoadedForId = "";
+    scriptText = "";
+    scriptBaseline = "";
+    scriptError = "";
     lastHistoryKey = `${task.id}:${task.runCount}:${task.lastRunAt}:${task.isRunning}`;
     loadHistory();
-    if (task.runtime !== "binary") {
+    if (task.runtime === "binary" && tab === "script") {
+      tab = "config";
+    } else if (tab === "script") {
       loadScript();
-    } else {
-      scriptText = "";
-      scriptBaseline = "";
-      scriptError = "";
-      if (tab === "script") tab = "config";
     }
   }
 
@@ -238,15 +242,12 @@
     dispatch("close");
   }
 
-  function scheduleTimer(fn: () => void, ms: number) {
-    const id = setTimeout(() => {
-      pendingTimers = pendingTimers.filter((t) => t !== id);
-      fn();
-    }, ms);
-    pendingTimers.push(id);
-  }
-
   onMount(() => {
+    const offState = appEvents.stateChanged.on(() => {
+      if (tab === "runs" || tab === "deliveries") {
+        void loadHistory(true);
+      }
+    });
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
         e.preventDefault();
@@ -259,10 +260,10 @@
     };
     window.addEventListener("keydown", onKey);
     return () => {
+      offState();
       window.removeEventListener("keydown", onKey);
       if (cronTimer) clearTimeout(cronTimer);
       if (feedbackTimer) clearTimeout(feedbackTimer);
-      for (const t of pendingTimers) clearTimeout(t);
     };
   });
 
@@ -308,7 +309,9 @@
   function switchTab(next: "config" | "script" | "runs" | "deliveries") {
     tab = next;
     feedback = "";
-    if (next === "runs" || next === "deliveries") {
+    if (next === "script" && task.runtime !== "binary" && scriptLoadedForId !== task.id) {
+      loadScript();
+    } else if (next === "runs" || next === "deliveries") {
       loadHistory();
     }
   }
@@ -399,14 +402,17 @@
   }
 
   async function loadScript() {
+    const targetId = task.id;
     loadingScript = true;
     scriptError = "";
     try {
-      const content = await TaskService.getTaskScript(task.id);
+      const content = await TaskService.getTaskScript(targetId);
+      if (task.id !== targetId) return;
       scriptText = content;
       scriptBaseline = content;
+      scriptLoadedForId = targetId;
     } catch (err) {
-      scriptError = formatError(err);
+      if (task.id === targetId) scriptError = formatError(err);
     } finally {
       loadingScript = false;
     }
@@ -427,18 +433,31 @@
   }
 
   async function loadHistory(silent = false) {
+    if (historyInFlight) {
+      historyQueued = true;
+      return;
+    }
+    const targetId = task.id;
+    historyInFlight = true;
     if (!silent) loadingHistory = true;
     try {
       const [r, d] = await Promise.all([
-        TaskService.listRuns(task.id, 30),
-        TaskService.listDeliveries(task.id, 30),
+        TaskService.listRuns(targetId, 30),
+        TaskService.listDeliveries(targetId, 30),
       ]);
-      runs = r;
-      deliveries = d;
+      if (task.id === targetId) {
+        runs = r;
+        deliveries = d;
+      }
     } catch (err) {
       if (!silent) setNote(formatError(err), true);
     } finally {
+      historyInFlight = false;
       if (!silent) loadingHistory = false;
+      if (historyQueued) {
+        historyQueued = false;
+        void loadHistory(true);
+      }
     }
   }
 
@@ -513,7 +532,6 @@
       await TaskService.runTaskNow(task.id);
       dispatch("updated", "");
       setNote("已开始运行");
-      scheduleTimer(() => loadHistory(true), 700);
     } catch (err) {
       setNote(formatError(err), true);
     }
@@ -579,7 +597,7 @@
     try {
       await TaskService.retryDelivery(id);
       setNote("已重新投递");
-      scheduleTimer(() => loadHistory(true), 600);
+      void loadHistory(true);
     } catch (err) {
       setNote(formatError(err), true);
     }

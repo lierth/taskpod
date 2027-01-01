@@ -6,6 +6,8 @@ import (
 	_ "embed"
 	"fmt"
 	"log"
+	"sync"
+	"sync/atomic"
 
 	"github.com/egoist/mygo"
 )
@@ -13,16 +15,25 @@ import (
 //go:embed resources/tray.png
 var trayMark []byte
 
-var trayAction = mygo.NewEvent[string]("trayAction")
+var (
+	trayAction   = mygo.NewEvent[string]("trayAction")
+	stateChanged = mygo.NewEvent[uint64]("stateChanged")
+)
 
 type appShell struct {
-	service     *TaskService
-	window      *mygo.Window
-	tray        *mygo.Tray
-	trayTitle   string
-	policy      mygo.ActivationPolicy
-	quitting    bool
-	startHidden bool
+	service           *TaskService
+	window            *mygo.Window
+	tray              *mygo.Tray
+	trayTitle         string
+	policy            mygo.ActivationPolicy
+	quitting          bool
+	startHidden       bool
+	menuIconOnce      sync.Once
+	menuIcon          *mygo.MenuIcon
+	traySynced        bool
+	lastShowInMenuBar bool
+	lastTraySummary   TraySummary
+	traySyncPending   atomic.Bool
 }
 
 func (a *appShell) showWindow() {
@@ -30,6 +41,9 @@ func (a *appShell) showWindow() {
 		return
 	}
 	a.startHidden = false
+	if mygo.App.IsHidden() {
+		mygo.App.Show()
+	}
 	if a.window.IsMinimized() {
 		a.window.Restore()
 	}
@@ -65,8 +79,19 @@ func trayStatus(sum TraySummary) string {
 	return line
 }
 
-func (a *appShell) buildTrayMenu() *mygo.Menu {
-	sum := a.service.GetSummary()
+func (a *appShell) cachedMenuIcon() *mygo.MenuIcon {
+	a.menuIconOnce.Do(func() {
+		icon, err := mygo.NewMenuIcon(trayMark, true)
+		if err != nil {
+			log.Printf("tray menu icon: %v", err)
+			return
+		}
+		a.menuIcon = icon
+	})
+	return a.menuIcon
+}
+
+func (a *appShell) buildTrayMenu(sum TraySummary) *mygo.Menu {
 	open := func(action string) func(*mygo.MenuItem, *mygo.Window) {
 		return func(*mygo.MenuItem, *mygo.Window) {
 			a.showWindow()
@@ -77,12 +102,8 @@ func (a *appShell) buildTrayMenu() *mygo.Menu {
 			}
 		}
 	}
-	icon, err := mygo.NewMenuIcon(trayMark, true)
-	if err != nil {
-		log.Printf("tray menu icon: %v", err)
-	}
 	items := []*mygo.MenuItem{
-		{Label: "打开 TaskPod", Icon: icon, Subtitle: trayStatus(sum), Click: open("")},
+		{Label: "打开 TaskPod", Icon: a.cachedMenuIcon(), Subtitle: trayStatus(sum), Click: open("")},
 		{Label: "新建 / 导入任务…", Accelerator: "CmdOrCtrl+N", Click: open("create")},
 		mygo.Separator(),
 	}
@@ -133,6 +154,8 @@ func (a *appShell) syncTray() {
 			a.tray = nil
 			a.trayTitle = ""
 		}
+		a.traySynced = true
+		a.lastShowInMenuBar = false
 		if policyChanged && !a.startHidden {
 			a.showWindow()
 		}
@@ -140,13 +163,17 @@ func (a *appShell) syncTray() {
 	}
 
 	sum := a.service.GetSummary()
+	if a.tray != nil && a.traySynced && a.lastShowInMenuBar && sum == a.lastTraySummary {
+		return
+	}
+
 	if a.tray == nil {
 		tray, err := mygo.NewTray(mygo.TrayOptions{
 			ID:             "taskpod",
 			Icon:           trayMark,
 			IconIsTemplate: true,
 			ToolTip:        "TaskPod",
-			Menu:           a.buildTrayMenu(),
+			Menu:           a.buildTrayMenu(sum),
 		})
 		if err != nil {
 			log.Printf("create tray: %v", err)
@@ -157,7 +184,7 @@ func (a *appShell) syncTray() {
 			a.toggleWindow()
 		})
 	} else {
-		a.tray.SetMenu(a.buildTrayMenu())
+		a.tray.SetMenu(a.buildTrayMenu(sum))
 	}
 
 	a.tray.SetToolTip("TaskPod · " + trayStatus(sum))
@@ -169,6 +196,9 @@ func (a *appShell) syncTray() {
 		a.trayTitle = nextTitle
 		a.tray.SetTitle(nextTitle)
 	}
+	a.lastTraySummary = sum
+	a.lastShowInMenuBar = true
+	a.traySynced = true
 }
 
 func main() {
@@ -239,11 +269,17 @@ func main() {
 		_ = n.Show()
 	}
 
+	mygo.App.OnActivate(func(bool) {
+		shell.showWindow()
+	})
 	mygo.App.OnSecondInstance(func([]string, string) {
 		shell.showWindow()
 	})
 	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
 		shell.quitting = true
+	})
+	mygo.App.OnQuitCanceled(func() {
+		shell.quitting = false
 	})
 	mygo.App.OnWindowAllClosed(func() {})
 	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
@@ -275,14 +311,22 @@ func main() {
 			Hidden:          startHidden,
 		})
 		shell.window.OnClose(func(event *mygo.CloseEvent) {
-			if !shell.quitting && service.GetSettings().ShowInMenuBar {
+			if !shell.quitting {
 				event.PreventDefault()
 				shell.window.Hide()
 			}
 		})
 
 		service.onStateChange = func() {
-			mygo.RunOnMain(shell.syncTray)
+			if shell.window != nil {
+				_ = stateChanged.Emit(shell.window, service.GetRevision())
+			}
+			if shell.traySyncPending.CompareAndSwap(false, true) {
+				mygo.RunOnMain(func() {
+					shell.traySyncPending.Store(false)
+					shell.syncTray()
+				})
+			}
 		}
 		shell.syncTray()
 		if !startHidden {

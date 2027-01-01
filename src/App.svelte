@@ -63,8 +63,10 @@
   let batchBusy = false;
 
   let refreshInFlight = false;
+  let refreshQueued = false;
   let pollErrorShown = false;
-  let lastSnapshot = "";
+  let lastRevision = 0;
+  let clockNow = Date.now();
   let drawerRef: { requestClose: () => void } | null = null;
   let settingsRef: { requestClose: () => void } | null = null;
 
@@ -120,12 +122,28 @@
     refresh(true);
     loadMeta();
 
-    const timer = setInterval(() => {
+    // Instant push sync from Go (MyGo event on desktop, SSE on web).
+    const offState = appEvents.stateChanged.on((rev) => {
+      if (rev !== lastRevision) void refresh(false);
+    });
+
+    // Low-frequency fallback sync in case a web proxy drops SSE silently.
+    const fallbackTimer = setInterval(() => {
       if (!document.hidden) void refresh(false);
-    }, 2500);
+    }, 30000);
+
+    // Local-only countdown tick (zero backend calls) while scheduled tasks are active.
+    const clockTimer = setInterval(() => {
+      if (!document.hidden && summary.activeCount > 0) {
+        clockNow = Date.now();
+      }
+    }, 10000);
 
     const onVisibility = () => {
-      if (!document.hidden) void refresh(false);
+      if (!document.hidden) {
+        clockNow = Date.now();
+        void refresh(false);
+      }
     };
     document.addEventListener("visibilitychange", onVisibility);
 
@@ -190,8 +208,10 @@
     window.addEventListener("keydown", onKey);
 
     return () => {
-      clearInterval(timer);
+      clearInterval(fallbackTimer);
+      clearInterval(clockTimer);
       document.removeEventListener("visibilitychange", onVisibility);
+      offState();
       offTray();
       mq?.removeEventListener?.("change", onSchemeChange);
       window.removeEventListener("keydown", onKey);
@@ -216,15 +236,18 @@
   }
 
   async function refresh(manual = false) {
-    if (refreshInFlight) return;
+    if (refreshInFlight) {
+      refreshQueued = true;
+      return;
+    }
     refreshInFlight = true;
     try {
-      const [list, sum] = await Promise.all([TaskService.listTasks(), TaskService.getSummary()]);
-      const snap = JSON.stringify([list, sum]);
-      if (manual || snap !== lastSnapshot) {
-        lastSnapshot = snap;
-        tasks = list;
-        summary = sum;
+      const dash = await TaskService.getDashboard();
+      if (manual || dash.revision !== lastRevision) {
+        lastRevision = dash.revision;
+        tasks = dash.tasks;
+        summary = dash.summary;
+        clockNow = Date.now();
       }
       if (pollErrorShown) {
         pollErrorShown = false;
@@ -237,6 +260,10 @@
       }
     } finally {
       refreshInFlight = false;
+      if (refreshQueued) {
+        refreshQueued = false;
+        void refresh(false);
+      }
     }
   }
 
@@ -450,11 +477,11 @@
     return "尚未运行";
   }
 
-  function formatNextRun(task: Task) {
+  function formatNextRun(task: Task, nowMs: number) {
     if (task.status !== "active" || task.schedule.kind === "manual" || !task.nextRunAt || task.nextRunAt.startsWith("0001-")) {
       return "";
     }
-    const ms = new Date(task.nextRunAt).getTime() - Date.now();
+    const ms = new Date(task.nextRunAt).getTime() - nowMs;
     if (Number.isNaN(ms)) return "";
     if (ms <= 0) return "即将运行";
     const sec = Math.ceil(ms / 1000);
@@ -666,7 +693,7 @@
       {#each visibleTasks as task (task.id)}
         {@const st = statusInfo(task)}
         {@const rt = runtimeBadge(task.runtime)}
-        {@const nextText = formatNextRun(task)}
+        {@const nextText = formatNextRun(task, clockNow)}
         {@const resultText = formatResultText(task)}
         <article
           class="event-row"

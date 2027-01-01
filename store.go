@@ -44,10 +44,20 @@ func (s *Store) Close() error {
 }
 
 func (s *Store) migrate(ctx context.Context) error {
-	statements := []string{
+	pragmas := []string{
 		`PRAGMA journal_mode = WAL`,
+		`PRAGMA synchronous = NORMAL`,
+		`PRAGMA temp_store = MEMORY`,
+		`PRAGMA cache_size = -16000`,
 		`PRAGMA foreign_keys = ON`,
-		`CREATE TABLE IF NOT EXISTS tasks (
+	}
+	for _, stmt := range pragmas {
+		if _, err := s.db.Execute(ctx, stmt); err != nil {
+			return fmt.Errorf("migrate %q: %w", stmt[:minInt(len(stmt), 40)], err)
+		}
+	}
+	ddl := []sqlite.Statement{
+		{SQL: `CREATE TABLE IF NOT EXISTS tasks (
 			id TEXT PRIMARY KEY,
 			name TEXT NOT NULL,
 			description TEXT NOT NULL DEFAULT '',
@@ -79,8 +89,8 @@ func (s *Store) migrate(ctx context.Context) error {
 			readme TEXT NOT NULL DEFAULT '',
 			created_at TEXT NOT NULL,
 			archived_at TEXT NOT NULL DEFAULT ''
-		)`,
-		`CREATE TABLE IF NOT EXISTS task_state (
+		)`},
+		{SQL: `CREATE TABLE IF NOT EXISTS task_state (
 			task_id TEXT PRIMARY KEY,
 			next_run_at TEXT NOT NULL DEFAULT '',
 			last_run_at TEXT NOT NULL DEFAULT '',
@@ -96,8 +106,8 @@ func (s *Store) migrate(ctx context.Context) error {
 			last_data_json TEXT NOT NULL DEFAULT '{}',
 			last_error TEXT NOT NULL DEFAULT '',
 			FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
-		)`,
-		`CREATE TABLE IF NOT EXISTS runs (
+		)`},
+		{SQL: `CREATE TABLE IF NOT EXISTS runs (
 			id TEXT PRIMARY KEY,
 			task_id TEXT NOT NULL,
 			started_at TEXT NOT NULL,
@@ -111,9 +121,9 @@ func (s *Store) migrate(ctx context.Context) error {
 			log_path TEXT NOT NULL DEFAULT '',
 			duration_ms INTEGER NOT NULL DEFAULT 0,
 			FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
-		)`,
-		`CREATE INDEX IF NOT EXISTS idx_runs_task_started ON runs(task_id, started_at DESC)`,
-		`CREATE TABLE IF NOT EXISTS deliveries (
+		)`},
+		{SQL: `CREATE INDEX IF NOT EXISTS idx_runs_task_started ON runs(task_id, started_at DESC)`},
+		{SQL: `CREATE TABLE IF NOT EXISTS deliveries (
 			id TEXT PRIMARY KEY,
 			run_id TEXT NOT NULL,
 			task_id TEXT NOT NULL,
@@ -127,18 +137,16 @@ func (s *Store) migrate(ctx context.Context) error {
 			created_at TEXT NOT NULL,
 			updated_at TEXT NOT NULL,
 			FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
-		)`,
-		`CREATE INDEX IF NOT EXISTS idx_deliveries_status_next ON deliveries(status, next_attempt_at)`,
-		`CREATE INDEX IF NOT EXISTS idx_deliveries_task_created ON deliveries(task_id, created_at DESC)`,
-		`CREATE TABLE IF NOT EXISTS app_settings (
+		)`},
+		{SQL: `CREATE INDEX IF NOT EXISTS idx_deliveries_status_next ON deliveries(status, next_attempt_at)`},
+		{SQL: `CREATE INDEX IF NOT EXISTS idx_deliveries_task_created ON deliveries(task_id, created_at DESC)`},
+		{SQL: `CREATE TABLE IF NOT EXISTS app_settings (
 			key TEXT PRIMARY KEY,
 			value_json TEXT NOT NULL
-		)`,
+		)`},
 	}
-	for _, stmt := range statements {
-		if _, err := s.db.Execute(ctx, stmt); err != nil {
-			return fmt.Errorf("migrate %q: %w", stmt[:minInt(len(stmt), 40)], err)
-		}
+	if _, err := s.db.Transaction(ctx, ddl); err != nil {
+		return fmt.Errorf("migrate schema: %w", err)
 	}
 	return nil
 }
@@ -211,17 +219,8 @@ func (s *Store) SaveSettings(ctx context.Context, cfg AppSettings) error {
 	return err
 }
 
-func (s *Store) SaveTask(ctx context.Context, t Task) error {
-	argsJSON, _ := json.Marshal(cleanArgs(t.Args))
-	envJSON, _ := json.Marshal(cleanEnvVars(t.Env))
-	channelsJSON, _ := json.Marshal(t.NotifyChannels)
-	eventsJSON, _ := json.Marshal(t.NotifyEvents)
-	extFlag := int64(0)
-	if t.ExternalPath {
-		extFlag = 1
-	}
-
-	_, err := s.db.Execute(ctx, `
+const (
+	upsertTaskSQL = `
 		INSERT INTO tasks (
 			id, name, description, version, file_name, package_dir, script_path, external_path,
 			runtime, interpreter, args_json, env_json, working_dir, output_mode, status,
@@ -259,21 +258,8 @@ func (s *Store) SaveTask(ctx context.Context, t Task) error {
 			config_json = excluded.config_json,
 			readme = excluded.readme,
 			archived_at = excluded.archived_at
-	`,
-		t.ID, t.Name, t.Description, t.Version, t.FileName, t.PackageDir, t.ScriptPath, extFlag,
-		t.Runtime, t.Interpreter, string(argsJSON), string(envJSON), t.WorkingDir, t.OutputMode, t.Status,
-		t.Schedule.Kind, t.Schedule.EverySeconds, t.Schedule.CronExpr, t.Schedule.StartAt, t.OnMatch, t.OnError, int64(t.ErrorThreshold),
-		t.TimeoutSecond, string(channelsJSON), string(eventsJSON), t.NotifyPolicy, t.NotifyCooldownSeconds,
-		t.ConfigJSON, t.Readme, formatTime(t.CreatedAt), formatTime(t.ArchivedAt),
-	)
-	if err != nil {
-		return err
-	}
-	return s.SaveTaskState(ctx, t)
-}
-
-func (s *Store) SaveTaskState(ctx context.Context, t Task) error {
-	_, err := s.db.Execute(ctx, `
+	`
+	upsertTaskStateSQL = `
 		INSERT INTO task_state (
 			task_id, next_run_at, last_run_at, run_count, consecutive_errors,
 			last_status, last_summary, last_fingerprint, last_output_hash,
@@ -293,11 +279,161 @@ func (s *Store) SaveTaskState(ctx context.Context, t Task) error {
 			last_state_json = excluded.last_state_json,
 			last_data_json = excluded.last_data_json,
 			last_error = excluded.last_error
-	`,
-		t.ID, formatTime(t.NextRunAt), formatTime(t.LastRunAt), int64(t.RunCount), int64(t.ConsecutiveErrors),
-		t.LastStatus, t.LastSummary, t.LastFingerprint, t.LastOutputHash,
-		t.LastNotifiedFingerprint, formatTime(t.LastNotifiedAt), t.LastStateJSON, t.LastDataJSON, t.LastError,
-	)
+	`
+	updateTaskStatusSQL = `UPDATE tasks SET status = ?, archived_at = ? WHERE id = ?`
+	insertRunSQL        = `
+		INSERT INTO runs (
+			id, task_id, started_at, finished_at, status, exit_code,
+			summary, error, stdout_excerpt, stderr_excerpt, log_path, duration_ms
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`
+	pruneRunsSQL = `
+		DELETE FROM runs WHERE task_id = ? AND id NOT IN (
+			SELECT id FROM runs WHERE task_id = ? ORDER BY started_at DESC LIMIT 200
+		)`
+	upsertDeliverySQL = `
+		INSERT INTO deliveries (
+			id, run_id, task_id, channel, status, attempts, max_attempts,
+			next_attempt_at, last_error, payload_json, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			status = excluded.status,
+			attempts = excluded.attempts,
+			max_attempts = excluded.max_attempts,
+			next_attempt_at = excluded.next_attempt_at,
+			last_error = excluded.last_error,
+			updated_at = excluded.updated_at
+	`
+)
+
+func saveTaskStmt(t Task) sqlite.Statement {
+	argsJSON, _ := json.Marshal(cleanArgs(t.Args))
+	envJSON, _ := json.Marshal(cleanEnvVars(t.Env))
+	channelsJSON, _ := json.Marshal(t.NotifyChannels)
+	eventsJSON, _ := json.Marshal(t.NotifyEvents)
+	extFlag := int64(0)
+	if t.ExternalPath {
+		extFlag = 1
+	}
+	return sqlite.Statement{
+		SQL: upsertTaskSQL,
+		Args: []any{
+			t.ID, t.Name, t.Description, t.Version, t.FileName, t.PackageDir, t.ScriptPath, extFlag,
+			t.Runtime, t.Interpreter, string(argsJSON), string(envJSON), t.WorkingDir, t.OutputMode, t.Status,
+			t.Schedule.Kind, t.Schedule.EverySeconds, t.Schedule.CronExpr, t.Schedule.StartAt, t.OnMatch, t.OnError, int64(t.ErrorThreshold),
+			t.TimeoutSecond, string(channelsJSON), string(eventsJSON), t.NotifyPolicy, t.NotifyCooldownSeconds,
+			t.ConfigJSON, t.Readme, formatTime(t.CreatedAt), formatTime(t.ArchivedAt),
+		},
+	}
+}
+
+func saveTaskStateStmt(t Task) sqlite.Statement {
+	return sqlite.Statement{
+		SQL: upsertTaskStateSQL,
+		Args: []any{
+			t.ID, formatTime(t.NextRunAt), formatTime(t.LastRunAt), int64(t.RunCount), int64(t.ConsecutiveErrors),
+			t.LastStatus, t.LastSummary, t.LastFingerprint, t.LastOutputHash,
+			t.LastNotifiedFingerprint, formatTime(t.LastNotifiedAt), t.LastStateJSON, t.LastDataJSON, t.LastError,
+		},
+	}
+}
+
+func updateTaskStatusStmt(t Task) sqlite.Statement {
+	return sqlite.Statement{
+		SQL:  updateTaskStatusSQL,
+		Args: []any{t.Status, formatTime(t.ArchivedAt), t.ID},
+	}
+}
+
+func insertRunStmt(run RunRecord) sqlite.Statement {
+	return sqlite.Statement{
+		SQL: insertRunSQL,
+		Args: []any{
+			run.ID, run.TaskID, formatTime(run.StartedAt), formatTime(run.FinishedAt),
+			run.Status, int64(run.ExitCode), run.Summary, run.Error,
+			run.StdoutExcerpt, run.StderrExcerpt, run.LogPath, run.DurationMs,
+		},
+	}
+}
+
+func pruneRunsStmt(taskID string) sqlite.Statement {
+	return sqlite.Statement{
+		SQL:  pruneRunsSQL,
+		Args: []any{taskID, taskID},
+	}
+}
+
+func saveDeliveryStmt(d DeliveryRecord) sqlite.Statement {
+	return sqlite.Statement{
+		SQL: upsertDeliverySQL,
+		Args: []any{
+			d.ID, d.RunID, d.TaskID, d.Channel, d.Status, int64(d.Attempts), int64(d.MaxAttempts),
+			formatTime(d.NextAttemptAt), d.LastError, d.PayloadJSON, formatTime(d.CreatedAt), formatTime(d.UpdatedAt),
+		},
+	}
+}
+
+func (s *Store) SaveTask(ctx context.Context, t Task) error {
+	_, err := s.db.Transaction(ctx, []sqlite.Statement{
+		saveTaskStmt(t),
+		saveTaskStateStmt(t),
+	})
+	return err
+}
+
+func (s *Store) SaveTaskState(ctx context.Context, t Task) error {
+	stmt := saveTaskStateStmt(t)
+	_, err := s.db.Execute(ctx, stmt.SQL, stmt.Args...)
+	return err
+}
+
+func (s *Store) SaveTaskStatusAndState(ctx context.Context, t Task) error {
+	_, err := s.db.Transaction(ctx, []sqlite.Statement{
+		updateTaskStatusStmt(t),
+		saveTaskStateStmt(t),
+	})
+	return err
+}
+
+// SaveTaskStateBatch persists multiple task state (and optional status) updates in one transaction.
+func (s *Store) SaveTaskStateBatch(ctx context.Context, tasks []Task, includeStatus []bool) error {
+	if len(tasks) == 0 {
+		return nil
+	}
+	stmts := make([]sqlite.Statement, 0, len(tasks)*2)
+	for i, t := range tasks {
+		if includeStatus != nil && i < len(includeStatus) && includeStatus[i] {
+			stmts = append(stmts, updateTaskStatusStmt(t))
+		}
+		stmts = append(stmts, saveTaskStateStmt(t))
+	}
+	_, err := s.db.Transaction(ctx, stmts)
+	return err
+}
+
+// RecordRunOutcome atomically persists a run record, updated task state, optional status change,
+// optional run-history pruning, and any queued deliveries in a single SQLite transaction.
+func (s *Store) RecordRunOutcome(
+	ctx context.Context,
+	run RunRecord,
+	t Task,
+	statusChanged bool,
+	deliveries []DeliveryRecord,
+	pruneRuns bool,
+) error {
+	stmts := make([]sqlite.Statement, 0, 3+len(deliveries))
+	stmts = append(stmts, insertRunStmt(run))
+	if pruneRuns {
+		stmts = append(stmts, pruneRunsStmt(run.TaskID))
+	}
+	if statusChanged {
+		stmts = append(stmts, updateTaskStatusStmt(t))
+	}
+	stmts = append(stmts, saveTaskStateStmt(t))
+	for _, d := range deliveries {
+		stmts = append(stmts, saveDeliveryStmt(d))
+	}
+	_, err := s.db.Transaction(ctx, stmts)
 	return err
 }
 
@@ -401,24 +537,11 @@ func (s *Store) DeleteTask(ctx context.Context, id string) error {
 }
 
 func (s *Store) InsertRun(ctx context.Context, run RunRecord) error {
-	_, err := s.db.Execute(ctx, `
-		INSERT INTO runs (
-			id, task_id, started_at, finished_at, status, exit_code,
-			summary, error, stdout_excerpt, stderr_excerpt, log_path, duration_ms
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`,
-		run.ID, run.TaskID, formatTime(run.StartedAt), formatTime(run.FinishedAt),
-		run.Status, int64(run.ExitCode), run.Summary, run.Error,
-		run.StdoutExcerpt, run.StderrExcerpt, run.LogPath, run.DurationMs,
-	)
-	if err != nil {
-		return err
-	}
-	_, _ = s.db.Execute(ctx, `
-		DELETE FROM runs WHERE task_id = ? AND id NOT IN (
-			SELECT id FROM runs WHERE task_id = ? ORDER BY started_at DESC LIMIT 200
-		)`, run.TaskID, run.TaskID)
-	return nil
+	_, err := s.db.Transaction(ctx, []sqlite.Statement{
+		insertRunStmt(run),
+		pruneRunsStmt(run.TaskID),
+	})
+	return err
 }
 
 func (s *Store) ListRuns(ctx context.Context, taskID string, limit int) ([]RunRecord, error) {
@@ -492,23 +615,26 @@ func (s *Store) GetRun(ctx context.Context, runID string) (RunRecord, bool, erro
 }
 
 func (s *Store) SaveDelivery(ctx context.Context, d DeliveryRecord) error {
-	_, err := s.db.Execute(ctx, `
-		INSERT INTO deliveries (
-			id, run_id, task_id, channel, status, attempts, max_attempts,
-			next_attempt_at, last_error, payload_json, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(id) DO UPDATE SET
-			status = excluded.status,
-			attempts = excluded.attempts,
-			max_attempts = excluded.max_attempts,
-			next_attempt_at = excluded.next_attempt_at,
-			last_error = excluded.last_error,
-			updated_at = excluded.updated_at
-	`,
-		d.ID, d.RunID, d.TaskID, d.Channel, d.Status, int64(d.Attempts), int64(d.MaxAttempts),
-		formatTime(d.NextAttemptAt), d.LastError, d.PayloadJSON, formatTime(d.CreatedAt), formatTime(d.UpdatedAt),
-	)
+	stmt := saveDeliveryStmt(d)
+	_, err := s.db.Execute(ctx, stmt.SQL, stmt.Args...)
 	return err
+}
+
+// NextPendingDelivery reports whether any delivery is pending and the earliest next_attempt_at.
+func (s *Store) NextPendingDelivery(ctx context.Context) (bool, time.Time, error) {
+	rows, err := s.db.Query(ctx, `
+		SELECT next_attempt_at
+		FROM deliveries
+		WHERE status = 'pending'
+		ORDER BY next_attempt_at ASC
+		LIMIT 1`)
+	if err != nil {
+		return false, time.Time{}, err
+	}
+	if len(rows.Values) == 0 {
+		return false, time.Time{}, nil
+	}
+	return true, parseTime(asString(rows.Values[0][0])), nil
 }
 
 func (s *Store) ListDeliveries(ctx context.Context, taskID string, limit int) ([]DeliveryRecord, error) {

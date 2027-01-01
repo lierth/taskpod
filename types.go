@@ -271,6 +271,13 @@ type TraySummary struct {
 	TotalCount   int `json:"totalCount"`
 }
 
+// DashboardSnapshot bundles tasks, summary, and monotonic state revision for single-roundtrip UI sync.
+type DashboardSnapshot struct {
+	Tasks    []Task      `json:"tasks"`
+	Summary  TraySummary `json:"summary"`
+	Revision uint64      `json:"revision"`
+}
+
 // TestTaskResult holds the output of a dry-run test execution.
 type TestTaskResult struct {
 	Status        string `json:"status"`

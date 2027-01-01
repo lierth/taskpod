@@ -73,6 +73,13 @@ export interface CreateTaskInput {
   startAt: string;
 }
 
+/** DashboardSnapshot bundles tasks, summary, and monotonic state revision for single-roundtrip UI sync. */
+export interface DashboardSnapshot {
+  tasks: Task[];
+  summary: TraySummary;
+  revision: number;
+}
+
 /** DeliveryRecord tracks one notification attempt for one channel. */
 export interface DeliveryRecord {
   id: string;
@@ -295,6 +302,9 @@ export const TaskService = {
   downloadAndInstallUpdate: bind<[], void>("TaskService.DownloadAndInstallUpdate", () => []),
   exportTask: bind<[string], ExportResult>("TaskService.ExportTask", (id: string) => [id]),
   getAppVersion: bind<[], string>("TaskService.GetAppVersion", () => []),
+  /** GetDashboard returns tasks, tray summary, and state revision in a single lock & roundtrip. */
+  getDashboard: bind<[], DashboardSnapshot>("TaskService.GetDashboard", () => []),
+  getRevision: bind<[], number>("TaskService.GetRevision", () => []),
   getRunLog: bind<[string], string>("TaskService.GetRunLog", (runID: string) => [runID]),
   getSettings: bind<[], AppSettings>("TaskService.GetSettings", () => []),
   getSummary: bind<[], TraySummary>("TaskService.GetSummary", () => []),
@@ -334,4 +344,5 @@ export const TaskService = {
 /** Events sent by the Go side. Subscribe with `events.name.on(listener)`. */
 export const events = {
   trayAction: event<string>("trayAction"),
+  stateChanged: event<number>("stateChanged"),
 } as const;

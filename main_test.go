@@ -918,3 +918,93 @@ func TestTickTasksSkipsSleepWakeMisfireButRunsWithinGraceWindow(t *testing.T) {
 	}
 	t.Fatal("expected task within grace window to execute")
 }
+
+func TestCronBitmaskEdgeCases(t *testing.T) {
+	cases := []struct {
+		expr string
+		from time.Time
+		want time.Time
+	}{
+		{
+			expr: "59 23 29 2 *",
+			from: time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC),
+			want: time.Date(2028, 2, 29, 23, 59, 0, 0, time.UTC),
+		},
+		{
+			expr: "0 0 1 1 *",
+			from: time.Date(2026, 12, 31, 23, 59, 0, 0, time.UTC),
+			want: time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC),
+		},
+		{
+			// Both dom=15 and dow=Mon are restricted -> OR semantics (June 15 2026 is Mon, next is Mon June 22).
+			expr: "0 9 15 * mon",
+			from: time.Date(2026, 6, 15, 9, 0, 0, 0, time.UTC),
+			want: time.Date(2026, 6, 22, 9, 0, 0, 0, time.UTC),
+		},
+		{
+			// Both dom=15 and dow=Wed -> hits Wed June 17 before July 15.
+			expr: "30 14 15 * wed",
+			from: time.Date(2026, 6, 15, 15, 0, 0, 0, time.UTC),
+			want: time.Date(2026, 6, 17, 14, 30, 0, 0, time.UTC),
+		},
+		{
+			expr: "5,35 2,22 * * *",
+			from: time.Date(2026, 6, 15, 22, 35, 0, 0, time.UTC),
+			want: time.Date(2026, 6, 16, 2, 5, 0, 0, time.UTC),
+		},
+	}
+	for _, tc := range cases {
+		got, err := nextCronTime(tc.expr, tc.from)
+		if err != nil {
+			t.Fatalf("cron %q from %v: %v", tc.expr, tc.from, err)
+		}
+		if !got.Equal(tc.want) {
+			t.Fatalf("cron %q from %v: got %v, want %v", tc.expr, tc.from, got, tc.want)
+		}
+	}
+
+	// Impossible calendar date (Feb 31) must return error cleanly.
+	if _, err := nextCronTime("0 0 31 2 *", time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)); err == nil {
+		t.Fatal("expected error for impossible Feb 31 cron")
+	}
+}
+
+func TestDashboardSnapshotAndStateChangeSubscription(t *testing.T) {
+	svc, err := newTaskServiceWithDir(t.TempDir())
+	if err != nil {
+		t.Fatalf("init service: %v", err)
+	}
+	defer svc.Shutdown()
+
+	ch, unsub := svc.subscribeStateChanges()
+	defer unsub()
+
+	initial := svc.GetDashboard()
+	if initial.Revision == 0 || len(initial.Tasks) != 0 {
+		t.Fatalf("unexpected initial dashboard: %+v", initial)
+	}
+
+	task, err := svc.CreateTask(CreateTaskInput{
+		Name:          "Push Test",
+		Runtime:       RuntimeShell,
+		ScriptContent: "#!/bin/sh\necho hi\n",
+		ScheduleKind:  "manual",
+	})
+	if err != nil {
+		t.Fatalf("create task: %v", err)
+	}
+
+	select {
+	case rev := <-ch:
+		if rev <= initial.Revision {
+			t.Fatalf("expected revision > %d, got %d", initial.Revision, rev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for state change push")
+	}
+
+	after := svc.GetDashboard()
+	if len(after.Tasks) != 1 || after.Tasks[0].ID != task.ID || after.Summary.TotalCount != 1 {
+		t.Fatalf("unexpected dashboard after create: %+v", after)
+	}
+}

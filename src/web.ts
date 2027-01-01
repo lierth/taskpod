@@ -12,6 +12,14 @@ interface WebAppLifecycle {
 
 let lifecycle: WebAppLifecycle | null = null;
 let loginVisible = false;
+let activeEventSource: EventSource | null = null;
+
+function closeEventStream(): void {
+  if (activeEventSource) {
+    activeEventSource.close();
+    activeEventSource = null;
+  }
+}
 
 export function setWebAppLifecycle(hooks: WebAppLifecycle): void {
   lifecycle = hooks;
@@ -24,6 +32,7 @@ function requestError(message: string): Error {
 }
 
 export function showLogin(message = ""): void {
+  closeEventStream();
   lifecycle?.unmountApp();
   const root = document.getElementById("app");
   if (!root) return;
@@ -155,6 +164,31 @@ export function installWebRuntime(): void {
   window.__TASKPOD_WEB__ = true;
   document.documentElement.dataset.web = "1";
   const listeners = new Map<string, Set<(...args: unknown[]) => void>>();
+
+  const ensureEventStream = () => {
+    const stateListeners = listeners.get("stateChanged");
+    if (!stateListeners || stateListeners.size === 0) {
+      closeEventStream();
+      return;
+    }
+    if (activeEventSource || loginVisible) return;
+    const es = new EventSource("/api/events");
+    activeEventSource = es;
+    es.onmessage = (ev) => {
+      const rev = Number(ev.data);
+      if (Number.isNaN(rev)) return;
+      const set = listeners.get("stateChanged");
+      if (!set) return;
+      for (const fn of set) {
+        try {
+          fn(rev);
+        } catch {
+          // Isolate listener errors.
+        }
+      }
+    };
+  };
+
   window.mygo = {
     call: (method: string, ...args: unknown[]) => invoke(method, args),
     callWith: (method: string, args: unknown[]) => invoke(method, args),
@@ -165,13 +199,29 @@ export function installWebRuntime(): void {
         listeners.set(name, set);
       }
       set.add(listener);
-      return () => set?.delete(listener);
+      if (name === "stateChanged") ensureEventStream();
+      return () => {
+        set?.delete(listener);
+        if (name === "stateChanged") ensureEventStream();
+      };
     },
     once: (name: string, listener: (...args: unknown[]) => void) => {
-      const set = listeners.get(name);
-      if (!set) return () => {};
-      set.add(listener);
-      return () => set.delete(listener);
+      let set = listeners.get(name);
+      if (!set) {
+        set = new Set();
+        listeners.set(name, set);
+      }
+      const wrapped = (...args: unknown[]) => {
+        set?.delete(wrapped);
+        if (name === "stateChanged") ensureEventStream();
+        listener(...args);
+      };
+      set.add(wrapped);
+      if (name === "stateChanged") ensureEventStream();
+      return () => {
+        set?.delete(wrapped);
+        if (name === "stateChanged") ensureEventStream();
+      };
     },
     channel: () => ({ onmessage: null, postMessage: () => {}, close: () => {} }),
     source: () => ({ onmessage: null, addEventListener: () => {}, close: () => {} }),

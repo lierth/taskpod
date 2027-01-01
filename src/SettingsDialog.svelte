@@ -90,18 +90,20 @@
       TaskService.getSettings(),
       TaskService.getAppVersion(),
       TaskService.detectRuntimes(),
-      TaskService.getSystemProxy(),
     ])
-      .then(([cfg, ver, rt, sysProxy]) => {
+      .then(([cfg, ver, rt]) => {
         if (JSON.stringify(form) === baseline) {
           form = { ...cfg };
           baseline = JSON.stringify(cfg);
         }
         appVersion = ver;
         detected = rt;
-        systemProxy = sysProxy;
       })
       .catch(() => {});
+
+    if (tab === "proxy") {
+      void refreshSystemProxy();
+    }
 
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {

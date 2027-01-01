@@ -12,13 +12,49 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
 const (
 	maxCaptureBytes = 256 * 1024
 	maxExcerptRunes = 800
+	lookPathTTL     = 10 * time.Second
 )
+
+type lookPathEntry struct {
+	found string
+	until time.Time
+}
+
+type shebangCacheEntry struct {
+	modUnixNano int64
+	size        int64
+	tokens      []string
+}
+
+var (
+	pathCacheMu sync.RWMutex
+	pathCache   = make(map[string]string)
+
+	lookPathCacheMu sync.RWMutex
+	lookPathCache   = make(map[string]lookPathEntry)
+
+	shebangCacheMu sync.RWMutex
+	shebangCache   = make(map[string]shebangCacheEntry)
+
+	logDirCache sync.Map
+
+	userHomeOnce sync.Once
+	userHomeDir  string
+)
+
+func cachedUserHomeDir() string {
+	userHomeOnce.Do(func() {
+		userHomeDir, _ = os.UserHomeDir()
+	})
+	return userHomeDir
+}
 
 type scriptInput struct {
 	TaskID        string          `json:"task_id"`
@@ -97,7 +133,15 @@ func buildAugmentedPATH(baseEnv []string, extraPath string) string {
 		}
 	}
 
-	home, _ := os.UserHomeDir()
+	cacheKey := current + "\x00" + extraPath
+	pathCacheMu.RLock()
+	if cached, ok := pathCache[cacheKey]; ok {
+		pathCacheMu.RUnlock()
+		return cached
+	}
+	pathCacheMu.RUnlock()
+
+	home := cachedUserHomeDir()
 	defaults := []string{
 		"/opt/homebrew/bin",
 		"/opt/homebrew/sbin",
@@ -116,7 +160,7 @@ func buildAugmentedPATH(baseEnv []string, extraPath string) string {
 	}
 
 	parts := make([]string, 0, 16)
-	seen := make(map[string]bool)
+	seen := make(map[string]bool, 16)
 	addList := func(raw string) {
 		for _, item := range strings.Split(raw, ":") {
 			item = strings.TrimSpace(item)
@@ -138,7 +182,15 @@ func buildAugmentedPATH(baseEnv []string, extraPath string) string {
 	for _, d := range defaults {
 		addList(d)
 	}
-	return strings.Join(parts, ":")
+	result := strings.Join(parts, ":")
+
+	pathCacheMu.Lock()
+	if len(pathCache) >= 32 {
+		pathCache = make(map[string]string)
+	}
+	pathCache[cacheKey] = result
+	pathCacheMu.Unlock()
+	return result
 }
 
 func lookPathIn(name, pathEnv string) string {
@@ -146,22 +198,40 @@ func lookPathIn(name, pathEnv string) string {
 	if name == "" {
 		return ""
 	}
+	cacheKey := name + "\x00" + pathEnv
+	now := time.Now()
+	lookPathCacheMu.RLock()
+	if entry, ok := lookPathCache[cacheKey]; ok && now.Before(entry.until) {
+		lookPathCacheMu.RUnlock()
+		return entry.found
+	}
+	lookPathCacheMu.RUnlock()
+
+	found := ""
 	if strings.Contains(name, string(os.PathSeparator)) {
 		if fi, err := os.Stat(name); err == nil && !fi.IsDir() {
-			return name
+			found = name
 		}
-		return ""
+	} else {
+		for _, dir := range strings.Split(pathEnv, ":") {
+			if dir == "" {
+				continue
+			}
+			candidate := filepath.Join(dir, name)
+			if fi, err := os.Stat(candidate); err == nil && !fi.IsDir() && fi.Mode()&0o111 != 0 {
+				found = candidate
+				break
+			}
+		}
 	}
-	for _, dir := range strings.Split(pathEnv, ":") {
-		if dir == "" {
-			continue
-		}
-		candidate := filepath.Join(dir, name)
-		if fi, err := os.Stat(candidate); err == nil && !fi.IsDir() && fi.Mode()&0o111 != 0 {
-			return candidate
-		}
+
+	lookPathCacheMu.Lock()
+	if len(lookPathCache) >= 128 {
+		lookPathCache = make(map[string]lookPathEntry)
 	}
-	return ""
+	lookPathCache[cacheKey] = lookPathEntry{found: found, until: now.Add(lookPathTTL)}
+	lookPathCacheMu.Unlock()
+	return found
 }
 
 func detectRuntimes(settings AppSettings) RuntimeInfo {
@@ -251,39 +321,61 @@ func splitCommandTokens(input string) ([]string, error) {
 }
 
 func readShebangTokens(scriptPath string) []string {
+	fi, err := os.Stat(scriptPath)
+	if err != nil || fi.IsDir() {
+		return nil
+	}
+	modNano := fi.ModTime().UnixNano()
+	size := fi.Size()
+
+	shebangCacheMu.RLock()
+	if cached, ok := shebangCache[scriptPath]; ok && cached.modUnixNano == modNano && cached.size == size {
+		shebangCacheMu.RUnlock()
+		return cached.tokens
+	}
+	shebangCacheMu.RUnlock()
+
 	f, err := os.Open(scriptPath)
 	if err != nil {
 		return nil
 	}
-	defer f.Close()
-	buf := make([]byte, 256)
-	n, _ := f.Read(buf)
-	if n < 2 || buf[0] != '#' || buf[1] != '!' {
-		return nil
-	}
-	line := string(buf[2:n])
-	if idx := strings.IndexByte(line, '\n'); idx >= 0 {
-		line = line[:idx]
-	}
-	line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
-	if line == "" {
-		return nil
-	}
-	fields := strings.Fields(line)
-	if len(fields) == 0 {
-		return nil
-	}
-	// Resolve `/usr/bin/env <prog>` directly so augmented PATH works cleanly.
-	if filepath.Base(fields[0]) == "env" && len(fields) >= 2 {
-		start := 1
-		for start < len(fields) && strings.HasPrefix(fields[start], "-") {
-			start++
+	var buf [256]byte
+	n, _ := f.Read(buf[:])
+	_ = f.Close()
+
+	var tokens []string
+	if n >= 2 && buf[0] == '#' && buf[1] == '!' {
+		line := string(buf[2:n])
+		if idx := strings.IndexByte(line, '\n'); idx >= 0 {
+			line = line[:idx]
 		}
-		if start < len(fields) {
-			return fields[start:]
+		line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+		if line != "" {
+			fields := strings.Fields(line)
+			if len(fields) > 0 {
+				// Resolve `/usr/bin/env <prog>` directly so augmented PATH works cleanly.
+				if filepath.Base(fields[0]) == "env" && len(fields) >= 2 {
+					start := 1
+					for start < len(fields) && strings.HasPrefix(fields[start], "-") {
+						start++
+					}
+					if start < len(fields) {
+						tokens = fields[start:]
+					}
+				} else {
+					tokens = fields
+				}
+			}
 		}
 	}
-	return fields
+
+	shebangCacheMu.Lock()
+	if len(shebangCache) >= 256 {
+		shebangCache = make(map[string]shebangCacheEntry)
+	}
+	shebangCache[scriptPath] = shebangCacheEntry{modUnixNano: modNano, size: size, tokens: tokens}
+	shebangCacheMu.Unlock()
+	return tokens
 }
 
 func resolveTaskCommand(task Task, settings AppSettings, pathEnv string) (string, []string, error) {
@@ -397,7 +489,8 @@ func runTaskScript(
 	}
 	timeout := time.Duration(timeoutSec) * time.Second
 
-	pathEnv := buildAugmentedPATH(os.Environ(), settings.ExtraPath)
+	baseEnv := os.Environ()
+	pathEnv := buildAugmentedPATH(baseEnv, settings.ExtraPath)
 	exe, args, resolveErr := resolveTaskCommand(task, settings, pathEnv)
 	if resolveErr != nil {
 		return taskExecution{
@@ -437,18 +530,19 @@ func runTaskScript(
 	if workDir != "" {
 		cmd.Dir = workDir
 	}
-	cmd.Env = buildTaskEnv(os.Environ(), pathEnv, task, runID, settings)
+	cmd.Env = buildTaskEnv(baseEnv, pathEnv, task, runID, settings)
 
 	stdoutBuf := &boundedBuffer{limit: maxCaptureBytes}
 	stderrBuf := &boundedBuffer{limit: maxCaptureBytes}
 	cmd.Stdout = stdoutBuf
 	cmd.Stderr = stderrBuf
 
+	redactor := newSecretRedactor(settings, task.Env)
 	execOut := taskExecution{}
 	if err := cmd.Start(); err != nil {
 		execOut.ExitCode = -1
 		execOut.DurationMs = time.Since(started).Milliseconds()
-		execOut.Err = fmt.Errorf("无法启动任务: %s", redactSecrets(settings, task.Env, err.Error()))
+		execOut.Err = fmt.Errorf("无法启动任务: %s", applyRedactor(redactor, err.Error()))
 		return execOut
 	}
 
@@ -468,8 +562,10 @@ func runTaskScript(
 	}
 
 	execOut.DurationMs = time.Since(started).Milliseconds()
-	execOut.Stdout = redactSecrets(settings, task.Env, stdoutBuf.String())
-	execOut.Stderr = redactSecrets(settings, task.Env, stderrBuf.String())
+	rawStdout := stdoutBuf.String()
+	rawStderr := stderrBuf.String()
+	execOut.Stdout = applyRedactor(redactor, rawStdout)
+	execOut.Stderr = applyRedactor(redactor, rawStderr)
 	execOut.StdoutExcerpt = excerpt(execOut.Stdout, maxExcerptRunes)
 	execOut.StderrExcerpt = excerpt(execOut.Stderr, maxExcerptRunes)
 
@@ -495,11 +591,11 @@ func runTaskScript(
 		} else if s := strings.TrimSpace(execOut.StdoutExcerpt); s != "" {
 			errMsg += ": " + lastNonEmptyLine(s)
 		}
-		execOut.Err = errors.New(redactSecrets(settings, task.Env, errMsg))
+		execOut.Err = errors.New(applyRedactor(redactor, errMsg))
 		return execOut
 	}
 
-	outcome, parseErr := parseTaskOutput(normalizeOutputMode(task.OutputMode), stdoutBuf.String(), settings, task.Env)
+	outcome, parseErr := parseTaskOutputWithRedactor(normalizeOutputMode(task.OutputMode), rawStdout, execOut.Stdout, redactor)
 	if parseErr != nil {
 		execOut.Err = parseErr
 		return execOut
@@ -509,8 +605,13 @@ func runTaskScript(
 }
 
 func parseTaskOutput(mode, rawStdout string, settings AppSettings, taskEnv []EnvVar) (parsedOutcome, error) {
+	redactor := newSecretRedactor(settings, taskEnv)
+	return parseTaskOutputWithRedactor(mode, rawStdout, applyRedactor(redactor, rawStdout), redactor)
+}
+
+func parseTaskOutputWithRedactor(mode, rawStdout, redactedStdout string, redactor *strings.Replacer) (parsedOutcome, error) {
 	trimmed := strings.TrimSpace(rawStdout)
-	redactedTrimmed := redactSecrets(settings, taskEnv, trimmed)
+	redactedTrimmed := strings.TrimSpace(redactedStdout)
 
 	hash := ""
 	if trimmed != "" {
@@ -532,7 +633,7 @@ func parseTaskOutput(mode, rawStdout string, settings AppSettings, taskEnv []Env
 		}
 		return parsedOutcome{
 			Status:      status,
-			Summary:     redactSecrets(settings, taskEnv, strings.TrimSpace(result.Summary)),
+			Summary:     applyRedactor(redactor, strings.TrimSpace(result.Summary)),
 			State:       json.RawMessage(compactJSON(result.State)),
 			Data:        json.RawMessage(compactJSON(result.Data)),
 			Fingerprint: strings.TrimSpace(result.Fingerprint),
@@ -576,11 +677,15 @@ func parseTaskOutput(mode, rawStdout string, settings AppSettings, taskEnv []Env
 	}
 }
 
+func isPathEnv(entry string) bool {
+	k, _, ok := strings.Cut(entry, "=")
+	return ok && strings.EqualFold(k, "PATH")
+}
+
 func buildTaskEnv(base []string, pathEnv string, task Task, runID string, settings AppSettings) []string {
 	env := make([]string, 0, len(base)+len(task.Env)+14)
 	for _, entry := range base {
-		upper := strings.ToUpper(entry)
-		if strings.HasPrefix(upper, "PATH=") || isProxyEnv(entry) {
+		if isPathEnv(entry) || isProxyEnv(entry) {
 			continue
 		}
 		env = append(env, entry)
@@ -607,51 +712,75 @@ func buildTaskEnv(base []string, pathEnv string, task Task, runID string, settin
 
 func writeRunLog(logsDir, taskID, runID, stdout, stderr string) string {
 	dir := filepath.Join(logsDir, taskID)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return ""
+	if _, ok := logDirCache.Load(dir); !ok {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return ""
+		}
+		logDirCache.Store(dir, struct{}{})
 	}
 	path := filepath.Join(dir, runID+".log")
-	var b strings.Builder
-	b.WriteString("=== STDOUT ===\n")
-	b.WriteString(stdout)
+	var buf bytes.Buffer
+	buf.Grow(len(stdout) + len(stderr) + 40)
+	buf.WriteString("=== STDOUT ===\n")
+	buf.WriteString(stdout)
 	if !strings.HasSuffix(stdout, "\n") {
-		b.WriteByte('\n')
+		buf.WriteByte('\n')
 	}
-	b.WriteString("\n=== STDERR ===\n")
-	b.WriteString(stderr)
+	buf.WriteString("\n=== STDERR ===\n")
+	buf.WriteString(stderr)
 	if !strings.HasSuffix(stderr, "\n") {
-		b.WriteByte('\n')
+		buf.WriteByte('\n')
 	}
-	if err := os.WriteFile(path, []byte(b.String()), 0o600); err != nil {
+	if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
+		if os.IsNotExist(err) {
+			if mkErr := os.MkdirAll(dir, 0o700); mkErr == nil {
+				logDirCache.Store(dir, struct{}{})
+				if os.WriteFile(path, buf.Bytes(), 0o600) == nil {
+					return path
+				}
+			}
+		}
 		return ""
 	}
 	return path
+}
+
+func newSecretRedactor(settings AppSettings, taskEnv []EnvVar) *strings.Replacer {
+	var pairs []string
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if len(s) >= 4 {
+			pairs = append(pairs, s, "***")
+		}
+	}
+	add(settings.TelegramBotToken)
+	add(settings.BarkKey)
+	add(settings.ProxyPassword)
+	add(settings.WebhookSecret)
+	add(settings.EmailPassword)
+	for _, kv := range taskEnv {
+		if kv.Secret && kv.Value != "" {
+			add(kv.Value)
+		}
+	}
+	if len(pairs) == 0 {
+		return nil
+	}
+	return strings.NewReplacer(pairs...)
+}
+
+func applyRedactor(r *strings.Replacer, text string) string {
+	if r == nil || text == "" {
+		return text
+	}
+	return r.Replace(text)
 }
 
 func redactSecrets(settings AppSettings, taskEnv []EnvVar, text string) string {
 	if text == "" {
 		return ""
 	}
-	secrets := []string{
-		settings.TelegramBotToken,
-		settings.BarkKey,
-		settings.ProxyPassword,
-		settings.WebhookSecret,
-		settings.EmailPassword,
-	}
-	for _, kv := range taskEnv {
-		if kv.Secret && strings.TrimSpace(kv.Value) != "" {
-			secrets = append(secrets, kv.Value)
-		}
-	}
-	out := text
-	for _, s := range secrets {
-		s = strings.TrimSpace(s)
-		if len(s) >= 4 {
-			out = strings.ReplaceAll(out, s, "***")
-		}
-	}
-	return out
+	return applyRedactor(newSecretRedactor(settings, taskEnv), text)
 }
 
 func compactJSON(raw json.RawMessage) string {
