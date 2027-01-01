@@ -24,7 +24,7 @@ import (
 
 const (
 	githubRepoSlug = "lierth/taskpod"
-	fallbackAppVer = "1.2.0"
+	fallbackAppVer = "1.2.1"
 )
 
 type githubRelease struct {

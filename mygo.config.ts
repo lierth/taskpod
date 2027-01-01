@@ -3,7 +3,7 @@ import { defineConfig } from "mygo-cli";
 export default defineConfig({
   name: "TaskPod",
   identifier: "com.lierth.taskpod",
-  version: "1.2.0",
+  version: "1.2.1",
   macos: {
     infoPlist: {
       LSUIElement: true,

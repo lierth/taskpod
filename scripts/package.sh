@@ -92,7 +92,7 @@ APP_NAME="${APP_NAME:-TaskPod}"
 
 if [[ -z "$VERSION" ]]; then
   VERSION="$(sed -nE 's/^[[:space:]]*version:[[:space:]]*"([^"]+)".*/\1/p' mygo.config.ts | head -n 1)"
-  VERSION="${VERSION:-1.2.0}"
+  VERSION="${VERSION:-1.2.1}"
 fi
 
 PLATFORM_DIR="${PLATFORM//\//-}"
